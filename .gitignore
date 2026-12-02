@@ -1,0 +1,22 @@
+# --- RAHASIA: berisi cookie login Threads. Jangan pernah dibagikan. ---
+browser_profile/
+
+# Data hasil scraping dan log (berisi data pribadi orang lain)
+data/
+logs/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+
+# Cache alat
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+cov_annotate/
+
+# macOS
+.DS_Store

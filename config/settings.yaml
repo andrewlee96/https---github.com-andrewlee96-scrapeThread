@@ -1,0 +1,38 @@
+# Pengaturan scraper. Aman diedit tanpa menyentuh kode.
+# Penjelasan lengkap: PLAN.md bagian 5b dan 5b-2.
+
+# Browser yang dipakai: brave atau chrome.
+# Kalau Brave bermasalah setelah update, pasang Google Chrome lalu ganti ke: chrome
+browser: brave
+
+# Export otomatis setelah `run` selesai normal: csv, json, atau false (mati).
+# Satu file per tag yang diproses, di data/exports/posts_<tag>_<waktu>_run.csv,
+# isinya HANYA postingan dari run itu. Semua data satu tag: `export --tag X`.
+# Tidak dijalankan bila run ditolak (cooldown), kena tanda bahaya, gagal, atau dibatalkan.
+# Sekali jalan bisa ditimpa: `run --export json` atau `run --export none`.
+auto_export: csv
+
+# Jeda acak dalam detik: [paling cepat, paling lama]. Minimal 1 detik.
+delays:
+  action_seconds: [3, 8]   # setelah membuka halaman / klik
+  scroll_seconds: [2, 6]   # setelah setiap scroll
+  between_targets_seconds: [60, 180]   # jeda antar target (dipakai mulai Fase 7)
+
+# Kondisi berhenti per target. Mana pun yang tercapai lebih dulu -> berhenti.
+limits:
+  tag:
+    max_posts: 10                 # maksimal postingan unik per tag (bebas, > 0)
+    max_scrolls: 40               # maksimal jumlah scroll (batas atas: 100); 1 halaman = ±12 scroll
+    max_minutes: 30               # maksimal lama per tag, menit (bebas, > 0)
+    stop_after_empty_scrolls: 3   # berhenti jika sekian scroll di dasar halaman tanpa data baru
+
+# Lapisan keamanan (PLAN.md bagian 5b & 5c, docs/specs/0003). `run` menolak jalan jika:
+# masih cooldown, di luar jam operasi, atau kuota harian habis.
+# `false` = mematikan jam operasi / kuota harian (dipakai selama run manual).
+# Cooldown setelah tanda bahaya TIDAK bisa dimatikan.
+safety:
+  active_hours: false          # mati (run manual). Nyalakan lagi mis. [8, 22] = hanya 08.00–22.00
+  max_runs_per_day: false      # mati (run manual). Nyalakan lagi mis. 3 (batas atas: 6)
+  cooldown_hours: [24, 48]     # setelah tanda bahaya: istirahat acak 24–48 jam (minimal 24)
+  max_consecutive_errors: 3    # respons tanpa data berturut-turut -> tanda bahaya (batas atas: 10)
+  max_targets_per_run: 5       # maksimal target per run (dipakai mulai Fase 7; batas atas: 10)

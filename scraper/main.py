@@ -1,0 +1,481 @@
+"""Perintah baris (CLI) proyek: `uv run python -m scraper <perintah>`.
+
+`run --tag X` menjalankan satu tag; `run` tanpa `--tag` menjalankan target di
+config/targets.yaml (Fase 7, docs/specs/0004). Keduanya dijaga lapisan keamanan Fase 6
+(docs/specs/0003): sebelum mulai dicek cooldown, jam operasi, dan kuota harian; tanda
+bahaya memasang cooldown dan mengirim notifikasi. Perintah `status` menyusul di Fase 9.
+"""
+
+import argparse
+import logging
+import random
+import sys
+from collections.abc import Sequence
+from contextlib import closing
+from datetime import date, datetime
+from pathlib import Path
+from typing import cast
+
+from scraper.browser import read_page_title
+from scraper.collector import TagSort
+from scraper.errors import ConfigError, GuardTripped, ScraperError
+from scraper.guard import gate_reason, history_from_runs, pick_cooldown_until, plan_targets
+from scraper.login import SessionState, run_login, run_session_check
+from scraper.notify import notify
+from scraper.paths import EXPORTS_DIR, LOGS_DIR, RAW_DIR
+from scraper.runner import MultiRunResult, RunSummary, run_targets
+from scraper.settings import (
+    EXPORT_FORMATS,
+    SUPPORTED_BROWSERS,
+    BrowserName,
+    ExportFormat,
+    Settings,
+    load_settings,
+    parse_limit,
+)
+from scraper.storage import (
+    ImportResult,
+    connect,
+    count_posts,
+    fetch_for_export,
+    finish_run,
+    import_run_dir,
+    recent_runs,
+    start_run,
+    write_export,
+)
+from scraper.targets import TagJob, TagTarget, load_targets, make_job, normalize_tag
+
+DEFAULT_CHECK_URL = "https://www.threads.com/"
+log = logging.getLogger("scraper.main")
+
+
+def now_local() -> datetime:
+    """Waktu sekarang dengan zona waktu laptop (diganti di tes)."""
+    return datetime.now().astimezone()
+
+
+def _add_browser_option(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--browser",
+        choices=SUPPORTED_BROWSERS,
+        default=None,
+        help="timpa pilihan browser di config/settings.yaml untuk sekali jalan ini",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="scraper",
+        description="Threads scraper lokal yang pelan dan aman (lihat PLAN.md).",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    check = commands.add_parser(
+        "check",
+        help="Pastikan browser bisa dibuka: buka satu halaman, tampilkan judulnya.",
+    )
+    check.add_argument("--url", default=DEFAULT_CHECK_URL, help="halaman yang dibuka")
+    check.add_argument(
+        "--session",
+        action="store_true",
+        help="pakai profil scraper (browser_profile/) dan periksa apakah masih login",
+    )
+    _add_browser_option(check)
+
+    login = commands.add_parser(
+        "login",
+        help="Login manual SATU KALI dengan akun cadangan; sesi disimpan di browser_profile/.",
+    )
+    _add_browser_option(login)
+
+    run = commands.add_parser(
+        "run",
+        help="Scrape pelan-pelan: satu tag (--tag) atau semua target di config/targets.yaml.",
+    )
+    run.add_argument(
+        "--tag", default=None, help="nama tag, mis. foodthreads (kosong = config/targets.yaml)"
+    )
+    run.add_argument(
+        "--sort",
+        choices=("recent", "top"),
+        default=None,
+        help="hanya bersama --tag: recent = tab Terbaru (bawaan), top = tab Teratas",
+    )
+    run.add_argument(
+        "--since",
+        type=date.fromisoformat,
+        default=None,
+        help="hanya bersama --tag: berhenti saat satu halaman penuh lebih lama dari "
+        "tanggal ini (YYYY-MM-DD)",
+    )
+    run.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="timpa max_posts (settings.yaml & targets.yaml) untuk sekali jalan ini",
+    )
+    run.add_argument(
+        "--full",
+        action="store_true",
+        help="matikan mode incremental (jangan berhenti saat bertemu data lama)",
+    )
+    run.add_argument(
+        "--export",
+        choices=(*EXPORT_FORMATS, "none"),
+        default=None,
+        help="export otomatis setelah run selesai normal (timpa auto_export di "
+        "settings.yaml); none = jangan export",
+    )
+    _add_browser_option(run)
+
+    import_raw = commands.add_parser(
+        "import-raw",
+        help="Masukkan data mentah lama (data/raw/<folder>) ke database. Tanpa membuka browser.",
+    )
+    import_raw.add_argument(
+        "folders",
+        nargs="*",
+        type=Path,
+        help="folder run di data/raw/ (kosong = semua folder)",
+    )
+
+    export = commands.add_parser(
+        "export",
+        help="Export isi database ke CSV/JSON di data/exports/. Tanpa membuka browser.",
+    )
+    export.add_argument("--format", choices=("csv", "json"), default="csv")
+    export.add_argument("--tag", default=None, help="hanya tag ini (kosong = semua)")
+    export.add_argument("--output", type=Path, default=None, help="lokasi file hasil")
+    return parser
+
+
+def limit_option(limit: int | None) -> int | None:
+    """Fungsi murni: --limit divalidasi sama seperti max_posts di settings.yaml."""
+    return None if limit is None else int(parse_limit(limit, 0, "max_posts"))
+
+
+def single_tag_target(raw_tag: str, sort: TagSort | None, since: date | None) -> TagTarget:
+    """Fungsi murni: target dari opsi `run --tag`."""
+    return TagTarget(tag=normalize_tag(raw_tag), sort=sort or "recent", since=since)
+
+
+def export_choice(option: str | None, configured: ExportFormat | None) -> ExportFormat | None:
+    """Fungsi murni: --export (sekali jalan) menang atas auto_export di settings.yaml."""
+    if option is None:
+        return configured
+    return None if option == "none" else cast(ExportFormat, option)
+
+
+def run_exports(
+    result: MultiRunResult, jobs: Sequence[TagJob]
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Fungsi murni: (tag, post_id yang terlihat di run ini) per tag, urut sesuai jalannya run.
+
+    Tag yang sama dua kali (mis. Terbaru + Teratas) digabung jadi satu, tanpa post_id dobel.
+    """
+    tag_by_name = {job.target.name: job.target.tag for job in jobs}
+    merged: dict[str, dict[str, None]] = {}
+    for summary in result.summaries:
+        ids = merged.setdefault(tag_by_name[summary.target], {})
+        ids.update(dict.fromkeys(summary.post_ids))
+    return tuple((tag, tuple(ids)) for tag, ids in merged.items())
+
+
+def plan_jobs(
+    targets: Sequence[TagTarget],
+    settings: Settings,
+    limit: int | None,
+    rng: random.Random,
+) -> tuple[tuple[TagJob, ...], tuple[str, ...]]:
+    """Fungsi murni: urutan acak, paling banyak max_targets_per_run. -> (jobs, dilewati)."""
+    chosen, skipped = plan_targets(targets, settings.safety.max_targets_per_run, rng)
+    jobs = tuple(make_job(target, settings.tag_limits, limit) for target in chosen)
+    return jobs, tuple(target.name for target in skipped)
+
+
+def run_label(jobs: Sequence[TagJob]) -> str:
+    """Fungsi murni: isi kolom runs.target, mis. 'tag:foodthreads,tag:kuliner'."""
+    return ",".join(job.target.name for job in jobs)
+
+
+def describe_result(result: MultiRunResult, skipped: Sequence[str]) -> str:
+    """Fungsi murni: ringkasan semua target dalam satu run."""
+    lines = [describe_run(summary) for summary in result.summaries]
+    if len(result.summaries) > 1:
+        lines.append(
+            f"Total: {sum(s.unique_posts for s in result.summaries)} postingan dari "
+            f"{len(result.summaries)} target, {sum(s.new_in_db for s in result.summaries)} baru."
+        )
+    if result.stopped_early:
+        lines.append(
+            f"⏸  Berhenti lebih awal ({result.stopped_early}). "
+            f"Belum diproses: {', '.join(result.not_run)}"
+        )
+    if skipped:
+        lines.append(
+            f"ℹ️  Tidak diproses run ini (melebihi safety.max_targets_per_run): {', '.join(skipped)}"
+        )
+    return "\n".join(lines)
+
+
+def result_message(result: MultiRunResult) -> str:
+    """Fungsi murni: isi kolom runs.message untuk run yang selesai normal."""
+    parts = [f"{summary.target}: {summary.stop_reason}" for summary in result.summaries]
+    if result.stopped_early:
+        parts.append(f"berhenti lebih awal: {result.stopped_early}")
+    return "; ".join(parts)
+
+
+def describe_run(summary: RunSummary) -> str:
+    """Fungsi murni: ringkasan run untuk pengguna."""
+    lines = [
+        f"✅ Selesai {summary.target}: {summary.unique_posts} postingan unik dari "
+        f"{summary.pages_saved} halaman, {summary.scrolls} scroll, {summary.minutes:g} menit.",
+        f"   Database: {summary.new_in_db} postingan baru, {summary.updated_in_db} diperbarui.",
+        f"   Berhenti karena: {summary.stop_reason}",
+        f"   Data mentah: {summary.run_dir}",
+    ]
+    return "\n".join(lines)
+
+
+def export_path(tag: str | None, fmt: ExportFormat, now: datetime, from_run: bool = False) -> Path:
+    """Fungsi murni: data/exports/posts_foodthreads_2026-12-02T1300.csv.
+
+    `from_run`: export otomatis berisi hasil satu run saja -> akhiran `_run`.
+    """
+    name = tag or "semua"
+    suffix = "_run" if from_run else ""
+    return EXPORTS_DIR / f"posts_{name}_{now.strftime('%Y-%m-%dT%H%M')}{suffix}.{fmt}"
+
+
+def describe_import(folder: Path, result: ImportResult) -> str:
+    """Fungsi murni: ringkasan impor satu folder."""
+    line = (
+        f"{folder.name}: {result.pages} halaman -> {result.inserted} baru, "
+        f"{result.updated} sudah ada"
+    )
+    if result.unreadable_pages:
+        line += f", {result.unreadable_pages} halaman tidak terbaca"
+    return line
+
+
+def run_import(folders: Sequence[Path]) -> int:
+    targets = sorted(folders) if folders else sorted(p for p in RAW_DIR.glob("*_*") if p.is_dir())
+    if not targets:
+        print(f"Tidak ada folder run di {RAW_DIR}.")
+        return 1
+    with closing(connect()) as connection:
+        for folder in targets:
+            try:
+                print(describe_import(folder, import_run_dir(connection, folder)))
+            except ValueError as error:
+                print(f"Dilewati {folder}: {error}")
+        print(f"Total di database: {count_posts(connection)} postingan.")
+    return 0
+
+
+def export_tag(fmt: ExportFormat, tag: str | None, output: Path | None = None) -> int:
+    """Tulis isi database (satu tag atau semua) ke file. -> jumlah baris (0 = tidak ditulis)."""
+    target = f"tag:{tag}" if tag else None
+    with closing(connect()) as connection:
+        rows = fetch_for_export(connection, target)
+    if not rows:
+        print(f"Database kosong untuk {target or 'semua tag'}; tidak ada yang di-export.")
+        return 0
+    path = write_export(rows, output or export_path(tag, fmt, datetime.now()), fmt)
+    print(f"✅ {len(rows)} postingan di-export ke {path}")
+    return len(rows)
+
+
+def run_export(fmt: ExportFormat, raw_tag: str | None, output: Path | None) -> int:
+    tag = normalize_tag(raw_tag) if raw_tag else None
+    return 0 if export_tag(fmt, tag, output) else 1
+
+
+def export_run_tag(fmt: ExportFormat, tag: str, post_ids: Sequence[str]) -> int:
+    """Tulis postingan yang terlihat di run ini untuk satu tag. -> jumlah baris."""
+    with closing(connect()) as connection:
+        rows = fetch_for_export(connection, post_ids=post_ids)
+    if not rows:
+        print(f"tag:{tag}: tidak ada postingan di run ini; tidak ada yang di-export.")
+        return 0
+    path = write_export(rows, export_path(tag, fmt, datetime.now(), from_run=True), fmt)
+    print(f"✅ tag:{tag}: {len(rows)} postingan dari run ini di-export ke {path}")
+    return len(rows)
+
+
+def auto_export(fmt: ExportFormat, per_tag: Sequence[tuple[str, Sequence[str]]]) -> int:
+    """Export otomatis setelah run: satu file per tag, hanya hasil run ini.
+
+    Gagal menulis -> 1, data tetap aman di database.
+    """
+    print(f"Export otomatis ({fmt}, hanya hasil run ini):")
+    try:
+        for tag, post_ids in per_tag:
+            export_run_tag(fmt, tag, post_ids)
+    except OSError as error:
+        log.error("Export otomatis gagal: %s", error)
+        print(
+            f"⚠️  Export otomatis gagal: {error}\n"
+            "   Data tetap aman di database; jalankan `uv run python -m scraper export` manual.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def setup_logging(command: str) -> Path:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    log_file = LOGS_DIR / f"{command}_{datetime.now().strftime('%Y-%m-%dT%H%M%S')}.log"
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=[logging.FileHandler(log_file, encoding="utf-8"), logging.StreamHandler()],
+    )
+    return log_file
+
+
+def describe_session(state: SessionState) -> str:
+    """Fungsi murni: status sesi -> pesan untuk pengguna."""
+    if state.logged_in:
+        return "✅ Sedang login. Sesi tersimpan di browser_profile/ dan akan dipakai ulang."
+    names = ", ".join(state.cookie_names) or "(tidak ada)"
+    return (
+        "❌ Belum login. Jalankan `uv run python -m scraper login`.\n"
+        f"   Cookie Threads yang ada (nama saja): {names}"
+    )
+
+
+def run_check(browser: BrowserName, url: str) -> int:
+    print(f"Membuka {url} di {browser} (profil sementara, tanpa login) ...", flush=True)
+    title = read_page_title(browser, url)
+    print(f"Berhasil. Judul halaman: {title!r}")
+    return 0
+
+
+def describe_cooldown(until: datetime) -> str:
+    """Fungsi murni: pesan tambahan setelah tanda bahaya."""
+    return (
+        f"   Cooldown otomatis sampai {until:%Y-%m-%d %H:%M}; "
+        "`run` menolak jalan sampai saat itu.\n"
+        "   Kalau Threads meminta verifikasi (checkpoint), selesaikan sendiri lewat "
+        "`uv run python -m scraper login`."
+    )
+
+
+def run_guarded(
+    settings: Settings,
+    browser: BrowserName,
+    jobs: tuple[TagJob, ...],
+    skipped: tuple[str, ...],
+    incremental: bool,
+    export: ExportFormat | None = None,
+) -> int:
+    """`run` di balik lapisan keamanan. Keputusan dari guard.py, tindakan di sini.
+
+    Satu pemanggilan = satu baris di tabel `runs` = satu jatah kuota harian, berapa pun
+    jumlah targetnya.
+    """
+    log_file = setup_logging("run")
+    label = run_label(jobs)
+    with closing(connect()) as connection:
+        started = now_local()
+        refusal = gate_reason(
+            started, history_from_runs(recent_runs(connection), started), settings.safety
+        )
+        if refusal:
+            log.warning("Run %s ditolak: %s", label, refusal)
+            print(f"⛔ Run ditolak: {refusal}.", file=sys.stderr)
+            return 1
+        if skipped:
+            log.info("Melebihi max_targets_per_run, tidak diproses: %s", ", ".join(skipped))
+        log.info("Urutan target run ini: %s", label)
+        run_id = start_run(connection, label, started)
+        try:
+            result = run_targets(settings, browser, jobs, incremental=incremental)
+        except GuardTripped as error:
+            until = pick_cooldown_until(now_local(), random.Random(), settings.safety)
+            finish_run(connection, run_id, now_local(), "danger", str(error), cooldown_until=until)
+            log.error("Cooldown dipasang sampai %s", until.isoformat(timespec="minutes"))
+            notify(
+                f"BAHAYA: run dihentikan. Cooldown sampai {until:%d/%m %H:%M}. Lihat log.",
+                danger=True,
+            )
+            raise GuardTripped(f"{error}\n{describe_cooldown(until)}") from error
+        except KeyboardInterrupt:
+            finish_run(connection, run_id, now_local(), "interrupted", "dibatalkan pengguna")
+            raise
+        except Exception as error:
+            finish_run(connection, run_id, now_local(), "error", f"{type(error).__name__}: {error}")
+            notify(f"Run gagal: {error}")
+            raise
+        posts = sum(summary.unique_posts for summary in result.summaries)
+        new = sum(summary.new_in_db for summary in result.summaries)
+        finish_run(
+            connection,
+            run_id,
+            now_local(),
+            "ok",
+            result_message(result),
+            unique_posts=posts,
+            new_posts=new,
+        )
+    notify(f"Selesai {len(result.summaries)} target: {posts} postingan, {new} baru.")
+    print(describe_result(result, skipped))
+    print(f"   Log: {log_file}")
+    if export and result.summaries:
+        return auto_export(export, run_exports(result, jobs))
+    return 0
+
+
+def report_session(state: SessionState) -> int:
+    print(describe_session(state))
+    return 0 if state.logged_in else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "import-raw":
+            return run_import(args.folders)
+        if args.command == "export":
+            return run_export(args.format, args.tag, args.output)
+        settings = load_settings()
+        browser: BrowserName = args.browser or settings.browser
+        if args.command == "run":
+            limit = limit_option(args.limit)
+            if args.tag is not None:
+                target = single_tag_target(args.tag, args.sort, args.since)
+                jobs, skipped = (make_job(target, settings.tag_limits, limit),), ()
+            elif args.sort is not None or args.since is not None:
+                raise ConfigError(
+                    "--sort dan --since hanya bersama --tag; untuk targets.yaml isi "
+                    "'sort:'/'since:' di file itu."
+                )
+            else:
+                jobs, skipped = plan_jobs(load_targets(), settings, limit, random.Random())
+            return run_guarded(
+                settings,
+                browser,
+                jobs,
+                skipped,
+                incremental=not args.full,
+                export=export_choice(args.export, settings.auto_export),
+            )
+        if args.command == "check" and args.session:
+            print(f"Memeriksa sesi login di {browser} (profil scraper) ...", flush=True)
+            return report_session(run_session_check(browser))
+        if args.command == "check":
+            return run_check(browser, args.url)
+        if args.command == "login":
+            print(f"Membuka halaman login di {browser} (profil scraper) ...", flush=True)
+            return report_session(run_login(browser))
+    except ScraperError as error:
+        print(f"Gagal: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nDibatalkan.", file=sys.stderr)
+        return 130
+    return 2

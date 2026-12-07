@@ -5,21 +5,25 @@ Respons dikenali lewat `fb_api_req_friendly_name` (lihat docs/specs/0001).
 """
 
 from dataclasses import dataclass
-from typing import Any
-from urllib.parse import quote, urlparse
+from typing import Any, cast
+from urllib.parse import urlparse
 
 from playwright.sync_api import BrowserContext, Page, Response
 
-from scraper.parser import TagSort, compact_variables, friendly_name, request_variables
+from scraper.parser import (
+    SEARCH_PRELOADER_NAME,
+    compact_variables,
+    friendly_name,
+    request_variables,
+)
 
-THREADS_ORIGIN = "https://www.threads.com"
 GRAPHQL_PATHS = ("/graphql/query", "/api/graphql")
-
-
-def tag_url(tag: str, sort: TagSort = "recent") -> str:
-    """URL halaman tag; `recent` langsung membuka tab Terbaru. Fungsi murni."""
-    url = f"{THREADS_ORIGIN}/search?q={quote(tag)}&serp_type=tags"
-    return f"{url}&filter=recent" if sort == "recent" else url
+# Hanya teks blok yang memuat penanda yang keluar dari browser. Blok <script> lain
+# di halaman yang sama berisi token login dan tidak pernah dibaca (spec 0005).
+PRELOADER_SCRIPTS_JS = """(marker) => Array.from(
+  document.querySelectorAll('script[type="application/json"]'),
+  (script) => script.textContent || ''
+).filter((text) => text.includes(marker))"""
 
 
 def is_graphql_url(url: str) -> bool:
@@ -88,3 +92,11 @@ def drain(matched: list[Response]) -> tuple[CapturedResponse, ...]:
         )
         for response in responses
     )
+
+
+def read_preloader_scripts(page: Page) -> tuple[str, ...]:
+    """Teks blok preloader hasil pencarian di halaman yang sedang terbuka (bisa kosong)."""
+    texts = page.evaluate(PRELOADER_SCRIPTS_JS, SEARCH_PRELOADER_NAME)
+    if not isinstance(texts, list):
+        return ()
+    return tuple(text for text in cast(list[object], texts) if isinstance(text, str))

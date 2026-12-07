@@ -5,11 +5,12 @@
 # safety.max_targets_per_run (settings.yaml), dengan jeda acak antar target
 # (delays.between_targets_seconds). Satu run = satu jatah kuota harian.
 #
-# Kolom per target (hanya type dan tag yang wajib):
-#   type: tag            # saat ini hanya 'tag' (profile/post belum didukung)
-#   tag: foodthreads     # tanpa '#'
+# Kolom per target (hanya type dan tag/query yang wajib):
+#   type: tag            # 'tag' atau 'search' (profile/post belum didukung)
+#   tag: foodthreads     # untuk type: tag, tanpa '#'
+#   query: "salt bread"  # untuk type: search, dipakai PERSIS seperti diketik (maks 100 karakter)
 #   sort: recent         # recent (Terbaru, bawaan) atau top (Teratas)
-#   max_posts: 30        # kosong = limits.tag.max_posts di settings.yaml
+#   max_posts: 30        # kosong = limits.tag / limits.search .max_posts di settings.yaml
 #   since: 2026-11-01    # berhenti saat satu halaman penuh lebih lama dari tanggal ini
 #   enabled: false       # matikan sementara tanpa menghapus
 
@@ -20,3 +21,7 @@ targets:
   - type: tag
     tag: momthreads
     sort: recent
+  # Contoh pencarian kata kunci (docs/specs/0005). Hapus '#' untuk menyalakan:
+  # - type: search
+  #   query: "salt bread"
+  #   sort: recent

@@ -1,9 +1,10 @@
 """Menjalankan target dari awal sampai berhenti (modul "pinggir").
 
 Satu run: buka browser SEKALI -> cek login -> untuk tiap target: [jeda acak antar
-target + cek jam operasi (mulai target kedua)] -> buka halaman tag -> ulangi:
-[baca respons tertangkap -> simpan mentah + ke database -> cek bahaya & kondisi
-berhenti -> scroll]. Keputusan ada di guard.py; modul ini hanya menjalankannya.
+target + cek jam operasi (mulai target kedua)] -> buka halaman target -> (kata kunci:
+baca halaman 1 dari blok preloader HTML, spec 0005) -> ulangi: [baca respons
+tertangkap -> simpan mentah + ke database -> cek bahaya & kondisi berhenti -> scroll].
+Keputusan ada di guard.py; modul ini hanya menjalankannya.
 """
 
 import logging
@@ -15,11 +16,13 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 from playwright.sync_api import Page
 
 from scraper.browser import open_profile_browser
-from scraper.collector import CapturedResponse, Listener, drain, listen_for, tag_url
+from scraper.collector import Listener, drain, listen_for, read_preloader_scripts
 from scraper.errors import GuardTripped, NotLoggedInError, ParseError
 from scraper.guard import (
     Progress,
@@ -36,11 +39,26 @@ from scraper.guard import (
 )
 from scraper.human import is_near_bottom, pause, pick_seconds, scroll_like_human
 from scraper.login import read_session
-from scraper.parser import SEARCH_QUERY_NAMES, parse_body, parse_search_page, search_sort_matches
+from scraper.parser import (
+    SEARCH_PRELOADER_NAME,
+    SEARCH_QUERY_NAMES,
+    parse_body,
+    parse_search_page,
+    preloaded_search_page,
+    search_sort_matches,
+)
 from scraper.paths import LOGS_DIR
 from scraper.settings import BrowserName, Settings
-from scraper.storage import connect, known_post_ids, new_run_dir, save_raw_page, upsert_posts
-from scraper.targets import TagJob
+from scraper.storage import (
+    RawPageMeta,
+    connect,
+    graphql_meta,
+    known_post_ids,
+    new_run_dir,
+    save_raw_page,
+    upsert_posts,
+)
+from scraper.targets import Job, SearchTarget
 
 NEAR_BOTTOM_PX = 2000
 log = logging.getLogger("scraper.run")
@@ -99,14 +117,13 @@ def _store_page(
     connection: sqlite3.Connection,
     run_dir: Path,
     index: int,
-    captured: CapturedResponse,
-    target: str,
+    meta: RawPageMeta,
+    payload: dict[str, Any],
 ) -> PageResult:
-    """Parse satu respons, simpan mentah + ke database. ParseError diteruskan ke pemanggil."""
-    payload = parse_body(captured.text)
+    """Parse satu halaman, simpan mentah + ke database. ParseError diteruskan ke pemanggil."""
     scraped_at = datetime.now()
-    parsed = parse_search_page(payload, target, scraped_at.isoformat(timespec="seconds"))
-    save_raw_page(run_dir, index, captured, payload, scraped_at)
+    parsed = parse_search_page(payload, meta.target, scraped_at.isoformat(timespec="seconds"))
+    save_raw_page(run_dir, index, meta, payload, scraped_at)
     post_ids = tuple(post.post_id for post in parsed.posts)
     known_before = known_post_ids(connection, post_ids)
     result = upsert_posts(connection, parsed.posts)
@@ -122,10 +139,39 @@ def _store_page(
     )
 
 
+def _store_preloaded_page(
+    page: Page, connection: sqlite3.Connection, run_dir: Path, target: str
+) -> PageResult | None:
+    """Halaman 1 pencarian kata kunci dari blok preloader HTML (spec 0005).
+
+    Tidak ditemukan atau tidak terbaca -> None + peringatan; BUKAN tanda bahaya (AC-4).
+    """
+    payload = preloaded_search_page(read_preloader_scripts(page))
+    if payload is None:
+        log.warning(
+            "Halaman 1 (blok %s) tidak ditemukan di HTML; lanjut dengan respons query saja",
+            SEARCH_PRELOADER_NAME,
+        )
+        return None
+    meta = RawPageMeta(
+        friendly_name=SEARCH_PRELOADER_NAME,
+        status=None,
+        url_path=urlparse(page.url).path,
+        variables=None,
+        target=target,
+        source="html",
+    )
+    try:
+        return _store_page(connection, run_dir, 1, meta, payload)
+    except ParseError as error:
+        log.warning("Halaman 1 dari HTML tidak bisa dibaca (%s); lanjut tanpa halaman itu", error)
+        return None
+
+
 def run_targets(
     settings: Settings,
     browser: BrowserName,
-    jobs: tuple[TagJob, ...],
+    jobs: tuple[Job, ...],
     incremental: bool = True,
     rng: random.Random | None = None,
 ) -> MultiRunResult:
@@ -152,22 +198,22 @@ def run_targets(
                     not_run = tuple(rest.target.name for rest in jobs[index:])
                     return MultiRunResult(tuple(summaries), not_run, outside)
             summaries.append(
-                _scrape_tag(page, connection, listener, settings, job, incremental, rng)
+                _scrape_target(page, connection, listener, settings, job, incremental, rng)
             )
     return MultiRunResult(tuple(summaries), (), None)
 
 
-def _scrape_tag(
+def _scrape_target(
     page: Page,
     connection: sqlite3.Connection,
     listener: Listener,
     settings: Settings,
-    job: TagJob,
+    job: Job,
     incremental: bool,
     rng: random.Random,
 ) -> RunSummary:
     target, limits = job.target, job.limits
-    run_dir = new_run_dir(f"tag-{target.tag}", datetime.now())
+    run_dir = new_run_dir(target.folder_slug, datetime.now())
     since = since_start(target.since, datetime.now().astimezone().tzinfo) if target.since else None
     log.info(
         "Mulai %s (sort=%s, incremental=%s, since=%s), batas: %s. Simpan ke %s",
@@ -190,11 +236,31 @@ def _scrape_tag(
     skipped_other_sort = 0
     started = time.monotonic()
 
-    page.goto(tag_url(target.tag, target.sort), wait_until="domcontentloaded")
+    page.goto(target.url, wait_until="domcontentloaded")
     pause(page, pick_seconds(rng, settings.delays.action))
     _check_danger(page, statuses)
     log.info("Halaman dibuka: %s", page.url)
-    page.screenshot(path=str(run_dir / "tag_page.png"))
+    kind = "search" if isinstance(target, SearchTarget) else "tag"
+    page.screenshot(path=str(run_dir / f"{kind}_page.png"))
+
+    if isinstance(target, SearchTarget) and (
+        first := _store_preloaded_page(page, connection, run_dir, target.name)
+    ):
+        # Dihitung sebagai data pencarian (guard), tapi tidak memicu incremental (AC-9):
+        # 4 postingan terlalu sedikit untuk urutan Terbaru yang tidak mutlak.
+        responses += 1
+        failed_in_row = next_failed_in_row(failed_in_row, len(first.post_ids))
+        pages_saved = 1
+        has_next = first.has_next_page
+        inserted, updated = first.inserted, first.updated
+        past_since = since is not None and page_older_than(first.created_ats, since)
+        seen.update(dict.fromkeys(first.post_ids))
+        log.info(
+            "Halaman 1 (HTML): %d postingan (%d baru di database, %d diperbarui)",
+            len(first.post_ids),
+            first.inserted,
+            first.updated,
+        )
 
     while True:
         _check_danger(page, statuses)
@@ -211,7 +277,9 @@ def _scrape_tag(
             if sort_ok is None:
                 log.warning("Urutan respons tidak diketahui; tetap disimpan")
             try:
-                result = _store_page(connection, run_dir, pages_saved + 1, captured, target.name)
+                payload = parse_body(captured.text)
+                meta = graphql_meta(captured, target.name)
+                result = _store_page(connection, run_dir, pages_saved + 1, meta, payload)
             except ParseError as error:
                 bad = run_dir / f"unparsed_{responses:03d}.txt"
                 bad.write_text(captured.text, encoding="utf-8")

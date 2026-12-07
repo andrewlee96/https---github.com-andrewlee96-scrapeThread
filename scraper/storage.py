@@ -14,7 +14,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from scraper.collector import CapturedResponse
 from scraper.errors import DatabaseError, ParseError
@@ -35,20 +35,49 @@ def new_run_dir(target_slug: str, started_at: datetime, root: Path = RAW_DIR) ->
     return path
 
 
+PageSource = Literal["graphql", "html"]
+
+
+@dataclass(frozen=True)
+class RawPageMeta:
+    """Metadata satu halaman mentah. Tanpa token sesi: hanya `variables` permintaan."""
+
+    friendly_name: str
+    status: int | None
+    url_path: str
+    variables: dict[str, Any] | None
+    target: str  # mis. 'search:salt bread'; dibaca `import-raw` sebelum nama folder
+    source: PageSource  # 'graphql' (respons query) atau 'html' (blok preloader, spec 0005)
+
+
+def graphql_meta(captured: CapturedResponse, target: str) -> RawPageMeta:
+    """Fungsi murni: metadata halaman dari respons GraphQL yang tertangkap."""
+    return RawPageMeta(
+        friendly_name=captured.friendly_name,
+        status=captured.status,
+        url_path=captured.url_path,
+        variables=captured.variables,
+        target=target,
+        source="graphql",
+    )
+
+
 def save_raw_page(
     run_dir: Path,
     index: int,
-    captured: CapturedResponse,
+    meta: RawPageMeta,
     payload: dict[str, Any],
     captured_at: datetime,
 ) -> Path:
-    """Simpan satu respons + metadata (tanpa token sesi) sebagai page_001.json, dst."""
+    """Simpan satu halaman + metadata (tanpa token sesi) sebagai page_001.json, dst."""
     record = {
-        "friendly_name": captured.friendly_name,
-        "status": captured.status,
-        "url_path": captured.url_path,
+        "friendly_name": meta.friendly_name,
+        "status": meta.status,
+        "url_path": meta.url_path,
         "captured_at": captured_at.isoformat(timespec="seconds"),
-        "variables": captured.variables,
+        "variables": meta.variables,
+        "target": meta.target,
+        "source": meta.source,
         "body": payload,
     }
     path = run_dir / f"page_{index:03d}.json"
@@ -57,7 +86,10 @@ def save_raw_page(
 
 
 def target_from_run_dir(name: str) -> str:
-    """Fungsi murni: '2026-12-02T121641_tag-foodthreads' -> 'tag:foodthreads'."""
+    """Fungsi murni: '2026-12-02T121641_tag-foodthreads' -> 'tag:foodthreads'.
+
+    Hanya untuk folder lama yang rekaman halamannya belum membawa `target`.
+    """
     _, _, slug = name.partition("_")
     kind, _, value = slug.partition("-")
     if not kind or not value:
@@ -322,12 +354,14 @@ def import_run_dir(connection: sqlite3.Connection, run_dir: Path) -> ImportResul
     """Masukkan ulang semua page_NNN.json dari satu folder run ke database.
 
     Berguna untuk data lama (mis. Fase 4) atau setelah parser diperbaiki.
-    Aman dijalankan berkali-kali: duplikat tidak bertambah.
+    Aman dijalankan berkali-kali: duplikat tidak bertambah. Target diambil dari
+    rekaman halaman (`target`); rekaman lama tanpa kolom itu memakai nama folder.
     """
-    target = target_from_run_dir(run_dir.name)
     pages = inserted = updated = unreadable = 0
     for page_file in sorted(run_dir.glob("page_*.json")):
         record = json.loads(page_file.read_text(encoding="utf-8"))
+        recorded = record.get("target") if isinstance(record, dict) else None
+        target = recorded if isinstance(recorded, str) else target_from_run_dir(run_dir.name)
         try:
             parsed = parse_search_page(record["body"], target, str(record["captured_at"]))
         except (ParseError, KeyError, TypeError):

@@ -81,6 +81,7 @@ class Settings:
     browser: BrowserName
     delays: Delays = DEFAULT_DELAYS
     tag_limits: Limits = DEFAULT_TAG_LIMITS
+    search_limits: Limits = DEFAULT_TAG_LIMITS  # pencarian kata kunci (spec 0005)
     safety: Safety = DEFAULT_SAFETY
     auto_export: ExportFormat | None = None  # export otomatis setelah run selesai normal
 
@@ -240,6 +241,7 @@ def parse_settings(raw: object) -> Settings:
             ),
         ),
         tag_limits=parse_limits(limits.get("tag"), DEFAULT_TAG_LIMITS, "limits.tag"),
+        search_limits=parse_limits(limits.get("search"), DEFAULT_TAG_LIMITS, "limits.search"),
         safety=parse_safety(data.get("safety"), DEFAULT_SAFETY),
         auto_export=parse_auto_export(data.get("auto_export")),
     )

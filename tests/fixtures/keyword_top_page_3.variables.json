@@ -1,0 +1,25 @@
+{
+  "friendly_name": "BarcelonaSearchResultsRefetchableQuery",
+  "variables": {
+    "after": "aec29ad374e040bba3187f46b21e122c:2",
+    "before": null,
+    "first": 10,
+    "has_communities": true,
+    "has_community_customization_permission": false,
+    "has_emerging_header": true,
+    "has_favicons": false,
+    "has_live_chats": true,
+    "has_serp_header": false,
+    "last": null,
+    "meta_place_id": null,
+    "pinned_ids": null,
+    "power_search_info": null,
+    "query": "salt bread",
+    "recent": 0,
+    "requested_subtab": null,
+    "search_surface": "default",
+    "serp_session_id": "c42196ad-7dde-481d-8ad7-f1a33288724f",
+    "tagID": null,
+    "trend_fbid": null
+  }
+}

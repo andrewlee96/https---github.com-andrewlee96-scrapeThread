@@ -2,7 +2,8 @@
 
 > **Untuk sesi chat baru:** baca file ini dulu, lalu [AGENTS.md](AGENTS.md)
 > (aturan kode) dan [PLAN.md](PLAN.md) (rencana lengkap, bahasa Indonesia).
-> Terakhir diperbarui: **2026-12-02**, setelah **Fase 7 selesai** (jenis target tag).
+> Terakhir diperbarui: **2026-12-03**, setelah jenis target **kata kunci** (`search`,
+> docs/specs/0005) dibangun dan lolos uji langsung kecil (run 3, 02:24 WIB).
 > Pengguna: pemula, berbahasa Indonesia; jelaskan langkah demi langkah.
 
 ---
@@ -58,6 +59,9 @@ tetap berlaku dan tidak bisa dimatikan. Nyalakan lagi sebelum Fase 8 (jadwal oto
   dan `BarcelonaSearchResultsRefetchableQuery` (ganti tab & tiap scroll).
   Alamatnya `/graphql/query` atau `/api/graphql`. Akar data: `data.searchResults`.
 - Postingan: `edges[i].node.thread.thread_items[0].post`; 20 per halaman.
+- Pencarian kata kunci (`serp_type=default`, spec 0005): 10 per halaman; halaman 1
+  TIDAK lewat `query`, tetapi tertanam di HTML (blok `BarcelonaSearchResultsQueryRelayPreloader`).
+  Blok `<script>` lain di halaman itu berisi token login, jadi HTML utuh tidak pernah dibaca.
 - **`variables.recent`** di form permintaan: `1` = Terbaru, `0` = Teratas. Threads
   **kadang memuat Teratas dulu** walau URL `filter=recent` → scraper menyaring
   setiap respons dengan `parser.search_sort_matches`.
@@ -102,7 +106,7 @@ Pemeriksaan kualitas (wajib lolos sebelum fase dianggap selesai):
 uv run ruff format . && uv run ruff check . && uv run pyright && uv run pytest --cov=scraper
 ```
 
-Status saat ini: **308 tes lolos**, ruff & pyright bersih. Cakupan 100% untuk
+Status saat ini: **410 tes lolos**, ruff & pyright bersih. Cakupan 100% untuk
 `parser.py`, `guard.py`, `targets.py`, `settings.py`, `storage.py`, `notify.py`, `paths.py`, `errors.py`.
 
 ## 6. Struktur kode (`scraper/`)
@@ -198,6 +202,16 @@ lagi sebelum tiap target, satu run = satu jatah kuota, `since` (file & `--since`
 `max_posts` per target, `enabled: false`. Detail: [docs/specs/0004](docs/specs/0004-multi-target.md).
 `run_targets` sudah dicoba dengan browser palsu yang memutar ulang fixture (di luar
 test suite); **belum** dicoba di Threads sungguhan dengan >1 target.
+- [x] Jenis target `search` (kata kunci, 2026-12-03, [docs/specs/0005](docs/specs/0005-keyword-search.md)):
+      `run --search "salt bread"`, `type: search` di targets.yaml, `limits.search`,
+      `export --search`. Halaman 1 (4 postingan) dibaca dari blok preloader HTML lewat
+      `collector.read_preloader_scripts` + `parser.preloaded_search_page`; halaman
+      berikutnya dari `BarcelonaSearchResultsRefetchableQuery` (10 per halaman).
+      Rekaman `page_NNN.json` kini membawa `target` dan `source` (`html`/`graphql`).
+- [x] Uji langsung kecil (2026-12-03 02:24 WIB, run 3, `--limit 10`): `page_001.json`
+      `"source": "html"` 4 postingan, halaman 2–3 dari `query` (`recent: 1`), 19 postingan unik,
+      tanpa peringatan, tanpa token di data mentah, export CSV 19 baris. Halaman 2 `query`
+      ternyata **mengulang 4 postingan halaman 1** (ditangani anti-duplikat `post_id`).
 - [ ] Jenis target `profile` (`@username`) dan `post` (+ balasan) + `limits.profile`:
       **pengguna** perlu eksplorasi DevTools dulu di Brave pribadi (seperti Fase 2):
       friendly name, contoh JSON → `tests/fixtures/`. Saat ini ditolak dengan pesan jelas.

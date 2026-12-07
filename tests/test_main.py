@@ -14,13 +14,15 @@ from scraper.main import (
     export_choice,
     export_path,
     limit_option,
+    option_target,
     run_exports,
+    run_label,
     single_tag_target,
 )
 from scraper.runner import MultiRunResult, RunSummary
 from scraper.settings import Limits
 from scraper.storage import ImportResult
-from scraper.targets import TagJob, TagTarget
+from scraper.targets import Job, SearchTarget, TagTarget
 
 
 def test_check_uses_threads_home_and_settings_browser_by_default() -> None:
@@ -190,10 +192,10 @@ def _summary(target: str, post_ids: tuple[str, ...] = ()) -> RunSummary:
 def test_run_exports_follow_run_order_and_merge_same_tag() -> None:
     limits = Limits(30, 40, 8, 3)
     jobs = (
-        TagJob(TagTarget("kuliner"), limits),
-        TagJob(TagTarget("resep", sort="top"), limits),
-        TagJob(TagTarget("resep"), limits),
-        TagJob(TagTarget("belum"), limits),
+        Job(TagTarget("kuliner"), limits),
+        Job(TagTarget("resep", sort="top"), limits),
+        Job(TagTarget("resep"), limits),
+        Job(TagTarget("belum"), limits),
     )
     result = MultiRunResult(
         (
@@ -204,7 +206,11 @@ def test_run_exports_follow_run_order_and_merge_same_tag() -> None:
         ("tag:belum",),
         "di luar jam operasi",
     )
-    assert run_exports(result, jobs) == (("resep", ("r1", "r2", "r3")), ("kuliner", ("k1",)))
+    exports = run_exports(result, jobs)
+    assert [(target.slug, ids) for target, ids in exports] == [
+        ("resep", ("r1", "r2", "r3")),
+        ("kuliner", ("k1",)),
+    ]
 
 
 def test_export_path_for_run() -> None:
@@ -212,3 +218,49 @@ def test_export_path_for_run() -> None:
     assert export_path("momthreads", "csv", now, from_run=True).name == (
         "posts_momthreads_2026-12-02T1521_run.csv"
     )
+
+
+# --- Pencarian kata kunci (spec 0005) ---------------------------------------------------
+
+
+def test_run_search_option() -> None:
+    args = build_parser().parse_args(["run", "--search", "salt bread", "--sort", "top"])
+    assert (args.tag, args.search, args.sort) == (None, "salt bread", "top")
+    assert build_parser().parse_args(["export", "--search", "salt bread"]).search == "salt bread"
+
+
+def test_option_target() -> None:
+    assert option_target(None, None, None, None) is None
+    assert option_target("#Kuliner", None, "top", None) == TagTarget("kuliner", sort="top")
+    target = option_target(None, "Salt Bread ", None, date(2026, 11, 1))
+    assert target == SearchTarget("Salt Bread ", "recent", None, date(2026, 11, 1))
+
+
+@pytest.mark.parametrize(
+    ("tag", "search", "sort", "message"),
+    [
+        ("x", "y", None, "salah satu"),
+        (None, None, "top", "hanya bersama --tag atau --search"),
+        (None, "", None, "kosong"),
+        (None, "salt\nbread", None, "karakter kontrol"),
+    ],
+)
+def test_option_target_refusals(
+    tag: str | None, search: str | None, sort: str | None, message: str
+) -> None:
+    with pytest.raises(ConfigError, match=message):
+        option_target(tag, search, sort, None)  # type: ignore[arg-type]
+
+
+def test_export_path_for_search_target() -> None:
+    now = datetime(2026, 12, 3, 9, 7)
+    target = SearchTarget("salt bread")
+    assert export_path(target.slug, "csv", now, from_run=True).name == (
+        "posts_search-salt_bread_2026-12-03T0907_run.csv"
+    )
+
+
+def test_run_label_mixes_kinds() -> None:
+    limits = Limits(30, 40, 8, 3)
+    jobs = (Job(TagTarget("foodthreads"), limits), Job(SearchTarget("salt bread"), limits))
+    assert run_label(jobs) == "tag:foodthreads,search:salt bread"

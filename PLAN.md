@@ -122,6 +122,7 @@ scraping threads/
 │   ├── targets.py           ← membaca config/targets.yaml → daftar TagTarget
 │   ├── guard.py             ← HANYA memutuskan: kuota habis? tanda bahaya? masih
 │   │                          cooldown? (fungsi murni, tanpa membuka file/browser)
+│   ├── status.py            ← teks ringkasan perintah `status` (fungsi murni)
 │   ├── errors.py            ← semua exception proyek (GuardTripped, ParseError, ConfigError)
 │   ├── storage.py           ← simpan ke SQLite, cegah duplikat, export,
 │   │                          riwayat run (kuota harian & cooldown)
@@ -152,7 +153,7 @@ scraping threads/
 | `media_urls` | daftar URL gambar/video | Opsional |
 | `is_reply`, `parent_post_id` | | Untuk balasan |
 | `quoted_post_id` | | Postingan yang dikutip (quote) |
-| `source_target` | `tag:foodthreads` atau `profile:@user` | Dari target mana data ini pertama diambil |
+| `source_target` | `tag:foodthreads`, `search:salt bread` (kata kunci persis, spec 0005), nanti `profile:@user` | Dari target mana data ini pertama diambil |
 | `first_scraped_at`, `last_scraped_at` | waktu pengambilan | Kapan pertama & terakhir terlihat; angka like ikut diperbarui |
 
 Skema database lengkap: [`docs/specs/0002-database-and-export.md`](docs/specs/0002-database-and-export.md).
@@ -372,6 +373,12 @@ yang membuka browser dan menyelesaikannya secara manual.
 - **Selesai bila:** berjalan sendiri 3 hari berturut-turut tanpa intervensi.
 
 ### Fase 9 — Perawatan rutin
+> **`status` selesai 2026-12-09** ([`docs/specs/0006`](docs/specs/0006-status-command.md)):
+> boleh run sekarang? (gerbang yang sama dengan `run`), run terakhir (`--runs N`),
+> jumlah postingan per target, peringatan (bahaya/error terakhir, run `ok` tanpa
+> postingan, run yang tidak pernah selesai). Tanpa browser. **Belum:** panduan perawatan
+> saat Threads berubah.
+
 - Threads akan mengubah struktur datanya sewaktu-waktu → gejalanya: parser
   menghasilkan 0 postingan. `uv run python -m scraper status` menampilkan ringkasan
   run terakhir (jumlah data, error, status cooldown).
@@ -401,11 +408,13 @@ uv run python -m scraper check --session  # cek profil scraper masih login
 uv run python -m scraper run --tag foodthreads            # satu tag, tab Terbaru (sudah ada)
 uv run python -m scraper run --tag foodthreads --limit 20 # batasi jumlah postingan sekali jalan
 uv run python -m scraper run --tag foodthreads --sort top # tab Teratas
+uv run python -m scraper run --search "salt bread"        # pencarian kata kunci (spec 0005)
 uv run python -m scraper run              # semua target di targets.yaml (Fase 7)
 uv run python -m scraper run --tag foodthreads --since 2026-11-01   # berhenti di data sebelum 1 Nov
 uv run python -m scraper run --tag foodthreads --full     # abaikan incremental (perbarui angka like)
 uv run python -m scraper import-raw                       # masukkan ulang data/raw/ ke database (tanpa browser)
 uv run python -m scraper export --tag foodthreads         # CSV ke data/exports/ (tanpa browser)
+uv run python -m scraper export --search "salt bread"     # CSV satu kata kunci
 uv run python -m scraper export --format json             # semua target, format JSON
 uv run python -m scraper status           # cek run terakhir & status cooldown
 ```
@@ -419,6 +428,8 @@ targets:
     max_posts: 30
     since: 2026-11-01     # opsional
     enabled: true         # opsional; false = dilewati
+  - type: search          # pencarian kata kunci (spec 0005), kolom sama dengan tag
+    query: "salt bread"   # persis seperti diketik, maks 100 karakter
   - type: profile
     username: contoh_akun
     max_posts: 50

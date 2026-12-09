@@ -158,13 +158,14 @@ uv run python -m scraper run --tag foodthreads --full
 
 ---
 
-## 4. Menentukan halaman (tag) yang di-scrape
+## 4. Menentukan halaman (tag atau kata kunci) yang di-scrape
 
-Kamu **tidak memasukkan URL langsung**. Saat ini hanya **halaman tag** yang didukung;
-URL dibuat otomatis dari nama tag:
+Kamu **tidak memasukkan URL langsung**. Yang didukung: **halaman tag** dan
+**pencarian kata kunci** (docs/specs/0005). URL dibuat otomatis:
 
 ```
---tag kuliner  →  https://www.threads.com/search?q=kuliner&serp_type=tags&filter=recent
+--tag kuliner           →  https://www.threads.com/search?q=kuliner&serp_type=tags&filter=recent
+--search "salt bread"   →  https://www.threads.com/search?q=salt%20bread&serp_type=default&filter=recent
 ```
 
 Halaman profil dan halaman satu postingan **belum didukung** (menunggu eksplorasi
@@ -185,7 +186,24 @@ uv run python -m scraper run --tag kuliner --since 2026-11-01
 | `--sort top` | Tab **Teratas** |
 | `--since YYYY-MM-DD` | Berhenti saat satu halaman penuh berisi postingan sebelum tanggal itu |
 
-### b. Beberapa tag sekaligus, lewat `config/targets.yaml`
+### a2. Satu kata kunci, lewat opsi perintah
+
+```bash
+uv run python -m scraper run --search "salt bread"
+uv run python -m scraper run --search "salt bread" --sort top --limit 20
+```
+
+- Kata kunci dipakai **persis seperti diketik**: "Salt Bread" dan "salt bread" jadi dua
+  target berbeda di database dan export. Paling panjang 100 karakter, tanpa baris baru.
+- Pakai tanda kutip bila ada spasi. `--tag` dan `--search` tidak boleh dipakai bersamaan.
+- Satu halaman kata kunci hanya 10 postingan (tag: 20). Batasnya diatur di
+  `limits.search` di `config/settings.yaml`.
+- 4 postingan teratas tidak datang lewat GraphQL tetapi tertanam di halaman. Scraper
+  membaca **hanya** blok data itu (blok lain berisi token login dan tidak pernah dibaca).
+  Kalau blok itu tidak ditemukan, run tetap lanjut dan log mencatat peringatan.
+- Threads juga menampilkan postingan yang teksnya tidak memuat kata kunci; semuanya disimpan.
+
+### b. Beberapa target sekaligus, lewat `config/targets.yaml`
 
 Edit [config/targets.yaml](config/targets.yaml):
 
@@ -207,9 +225,13 @@ targets:
   - type: tag
     tag: jajanan
     enabled: false         # dimatikan sementara tanpa dihapus
+
+  - type: search           # pencarian kata kunci
+    query: "salt bread"    # persis seperti diketik
+    sort: recent
 ```
 
-Lalu jalankan **tanpa** `--tag`:
+Lalu jalankan **tanpa** `--tag`/`--search`:
 
 ```bash
 uv run python -m scraper run
@@ -220,7 +242,9 @@ uv run python -m scraper run
 - Antar target ada jeda acak 1–3 menit; semuanya dalam **satu** jendela Brave.
 - Satu run = satu jatah kuota harian, berapa pun jumlah targetnya.
 - `--limit` dan `--full` tetap bisa dipakai. `--sort` dan `--since` hanya bersama
-  `--tag`; untuk `targets.yaml` isi `sort:`/`since:` di file itu.
+  `--tag` atau `--search`; untuk `targets.yaml` isi `sort:`/`since:` di file itu.
+- Tag dan kata kunci boleh dicampur; kolom `runs.target` jadi mis.
+  `tag:foodthreads,search:salt bread`.
 
 ---
 
@@ -264,6 +288,7 @@ uv run python -m scraper export --format csv
 |---|---|
 | `export --format csv` | Semua tag dalam satu CSV |
 | `export --format csv --tag kuliner` | Hanya tag `kuliner` |
+| `export --format csv --search "salt bread"` | Hanya kata kunci itu (`posts_search-salt_bread_...csv`) |
 | `export --format json` | JSON, untuk diolah program lain |
 | `export --output hasil.csv` | Simpan ke lokasi pilihanmu |
 
@@ -389,6 +414,25 @@ Jika terjadi:
 Pesan `⛔ Run ditolak: masih cooldown ...` berarti tunggu sampai waktu yang tertera.
 Jangan mengakalinya. Cooldown tidak bisa dimatikan di pengaturan.
 
+### Cek keadaan kapan saja: `status`
+
+```bash
+uv run python -m scraper status            # tanpa membuka browser, aman kapan saja
+uv run python -m scraper status --runs 10  # tampilkan 10 run terakhir (bawaan 5)
+```
+
+Isinya:
+
+1. **Boleh run sekarang?** `✅ Ya` atau `⛔ Tidak: <alasan>` (cooldown, jam operasi,
+   kuota). Ini pengecekan yang sama persis dengan `run`.
+2. **Run terakhir**: waktu mulai, hasil (`✅ ok`, `🛑 bahaya`, `❌ error`,
+   `⏹ dibatalkan`, `⏳ belum selesai`), jumlah postingan, lama, alasan berhenti.
+3. **Database**: jumlah postingan per tag/kata kunci, postingan terbaru, kapan
+   terakhir diambil.
+4. **Perlu diperhatikan**: muncul hanya bila ada masalah, mis. run terakhir kena
+   tanda bahaya, run selesai tanpa satu pun postingan (tanda Threads mengubah
+   struktur datanya), atau run yang tidak pernah selesai (laptop sleep/terminal ditutup).
+
 Berhenti **normal** (batas postingan/scroll/waktu tercapai, data habis) bukan tanda
 bahaya dan tidak memicu cooldown.
 
@@ -417,9 +461,11 @@ kali dalam menit yang sama akan menimpa file pertama.
 ## 9. Ringkasan perintah
 
 ```bash
+uv run python -m scraper status                   # boleh run? run terakhir, isi database
 uv run python -m scraper check --session          # masih login?
 uv run python -m scraper login                    # login manual (sekali / ganti akun)
 uv run python -m scraper run --tag foodthreads --limit 30   # scrape satu tag
+uv run python -m scraper run --search "salt bread" --limit 30   # scrape satu kata kunci
 uv run python -m scraper run                      # scrape semua target di targets.yaml
 uv run python -m scraper run --tag foodthreads --full       # abaikan berhenti incremental
 uv run python -m scraper run --tag foodthreads --export none   # run tanpa export otomatis
@@ -428,4 +474,4 @@ open data/exports                                 # buka folder hasil
 uv run python -m scraper import-raw               # bangun ulang database dari data/raw/
 ```
 
-Alur harian: `check --session` → `run` (CSV otomatis dibuat) → `open data/exports`.
+Alur harian: `status` → `check --session` → `run` (CSV otomatis dibuat) → `open data/exports`.

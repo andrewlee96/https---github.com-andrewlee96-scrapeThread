@@ -6,8 +6,9 @@
 browser: brave
 
 # Export otomatis setelah `run` selesai normal: csv, json, atau false (mati).
-# Satu file per tag yang diproses, di data/exports/posts_<tag>_<waktu>_run.csv,
-# isinya HANYA postingan dari run itu. Semua data satu tag: `export --tag X`.
+# Satu file per target yang diproses, di data/exports/posts_<tag>_<waktu>_run.csv
+# (kata kunci: posts_search-<kata_kunci>_<waktu>_run.csv), isinya HANYA postingan dari
+# run itu. Semua data satu target: `export --tag X` atau `export --search "kata kunci"`.
 # Tidak dijalankan bila run ditolak (cooldown), kena tanda bahaya, gagal, atau dibatalkan.
 # Sekali jalan bisa ditimpa: `run --export json` atau `run --export none`.
 auto_export: csv
@@ -21,10 +22,19 @@ delays:
 # Kondisi berhenti per target. Mana pun yang tercapai lebih dulu -> berhenti.
 limits:
   tag:
-    max_posts: 10                 # maksimal postingan unik per tag (bebas, > 0)
+    max_posts: 50                 # maksimal postingan unik per tag (bebas, > 0)
     max_scrolls: 40               # maksimal jumlah scroll (batas atas: 100); 1 halaman = ±12 scroll
     max_minutes: 30               # maksimal lama per tag, menit (bebas, > 0)
     stop_after_empty_scrolls: 3   # berhenti jika sekian scroll di dasar halaman tanpa data baru
+  # Pencarian kata kunci (`run --search`, `type: search`; docs/specs/0005).
+  # Kolom sama dengan `tag`. Bagian ini boleh dihapus: kolom yang kosong memakai bawaan
+  # (max_posts 30, max_scrolls 40, max_minutes 8, stop_after_empty_scrolls 3).
+  # Satu halaman kata kunci hanya 10 postingan (tag: 20), jadi butuh lebih banyak scroll.
+  search:
+    max_posts: 50
+    max_scrolls: 40
+    max_minutes: 30
+    stop_after_empty_scrolls: 3
 
 # Lapisan keamanan (PLAN.md bagian 5b & 5c, docs/specs/0003). `run` menolak jalan jika:
 # masih cooldown, di luar jam operasi, atau kuota harian habis.

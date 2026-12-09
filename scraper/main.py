@@ -1,9 +1,11 @@
 """Perintah baris (CLI) proyek: `uv run python -m scraper <perintah>`.
 
-`run --tag X` menjalankan satu tag; `run` tanpa `--tag` menjalankan target di
+`run --tag X` menjalankan satu tag, `run --search "kata kunci"` satu pencarian kata
+kunci (docs/specs/0005); `run` tanpa keduanya menjalankan target di
 config/targets.yaml (Fase 7, docs/specs/0004). Keduanya dijaga lapisan keamanan Fase 6
 (docs/specs/0003): sebelum mulai dicek cooldown, jam operasi, dan kuota harian; tanda
-bahaya memasang cooldown dan mengirim notifikasi. Perintah `status` menyusul di Fase 9.
+bahaya memasang cooldown dan mengirim notifikasi. `status` (Fase 9, docs/specs/0006)
+meringkas riwayat run, isi database, dan apakah `run` boleh jalan sekarang, tanpa browser.
 """
 
 import argparse
@@ -17,12 +19,12 @@ from pathlib import Path
 from typing import cast
 
 from scraper.browser import read_page_title
-from scraper.collector import TagSort
 from scraper.errors import ConfigError, GuardTripped, ScraperError
 from scraper.guard import gate_reason, history_from_runs, pick_cooldown_until, plan_targets
 from scraper.login import SessionState, run_login, run_session_check
 from scraper.notify import notify
-from scraper.paths import EXPORTS_DIR, LOGS_DIR, RAW_DIR
+from scraper.parser import TagSort
+from scraper.paths import DB_PATH, EXPORTS_DIR, LOGS_DIR, RAW_DIR
 from scraper.runner import MultiRunResult, RunSummary, run_targets
 from scraper.settings import (
     EXPORT_FORMATS,
@@ -33,6 +35,7 @@ from scraper.settings import (
     load_settings,
     parse_limit,
 )
+from scraper.status import DEFAULT_SHOWN_RUNS, MAX_SHOWN_RUNS, status_report
 from scraper.storage import (
     ImportResult,
     connect,
@@ -42,9 +45,20 @@ from scraper.storage import (
     import_run_dir,
     recent_runs,
     start_run,
+    target_stats,
     write_export,
 )
-from scraper.targets import TagJob, TagTarget, load_targets, make_job, normalize_tag
+from scraper.targets import (
+    Job,
+    SearchTarget,
+    TagTarget,
+    Target,
+    limits_for,
+    load_targets,
+    make_job,
+    normalize_tag,
+    validate_query,
+)
 
 DEFAULT_CHECK_URL = "https://www.threads.com/"
 log = logging.getLogger("scraper.main")
@@ -91,22 +105,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = commands.add_parser(
         "run",
-        help="Scrape pelan-pelan: satu tag (--tag) atau semua target di config/targets.yaml.",
+        help="Scrape pelan-pelan: satu tag (--tag), satu kata kunci (--search), "
+        "atau semua target di config/targets.yaml.",
     )
     run.add_argument(
         "--tag", default=None, help="nama tag, mis. foodthreads (kosong = config/targets.yaml)"
     )
     run.add_argument(
+        "--search",
+        default=None,
+        help='kata kunci, mis. "salt bread", dipakai persis seperti diketik',
+    )
+    run.add_argument(
         "--sort",
         choices=("recent", "top"),
         default=None,
-        help="hanya bersama --tag: recent = tab Terbaru (bawaan), top = tab Teratas",
+        help="hanya bersama --tag/--search: recent = tab Terbaru (bawaan), top = tab Teratas",
     )
     run.add_argument(
         "--since",
         type=date.fromisoformat,
         default=None,
-        help="hanya bersama --tag: berhenti saat satu halaman penuh lebih lama dari "
+        help="hanya bersama --tag/--search: berhenti saat satu halaman penuh lebih lama dari "
         "tanggal ini (YYYY-MM-DD)",
     )
     run.add_argument(
@@ -146,8 +166,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export.add_argument("--format", choices=("csv", "json"), default="csv")
     export.add_argument("--tag", default=None, help="hanya tag ini (kosong = semua)")
+    export.add_argument("--search", default=None, help="hanya kata kunci ini (kosong = semua)")
     export.add_argument("--output", type=Path, default=None, help="lokasi file hasil")
+
+    status = commands.add_parser(
+        "status",
+        help="Ringkasan: boleh run sekarang? (cooldown, jam, kuota), run terakhir, isi "
+        "database, peringatan. Tanpa membuka browser.",
+    )
+    status.add_argument(
+        "--runs",
+        type=int,
+        default=DEFAULT_SHOWN_RUNS,
+        help=f"jumlah run terakhir yang ditampilkan (1–{MAX_SHOWN_RUNS}, "
+        f"bawaan {DEFAULT_SHOWN_RUNS})",
+    )
     return parser
+
+
+def runs_option(shown: int) -> int:
+    """Fungsi murni: `status --runs` harus 1 sampai MAX_SHOWN_RUNS."""
+    if not 1 <= shown <= MAX_SHOWN_RUNS:
+        raise ConfigError(f"--runs harus antara 1 dan {MAX_SHOWN_RUNS} (diberikan: {shown}).")
+    return shown
 
 
 def limit_option(limit: int | None) -> int | None:
@@ -160,6 +201,34 @@ def single_tag_target(raw_tag: str, sort: TagSort | None, since: date | None) ->
     return TagTarget(tag=normalize_tag(raw_tag), sort=sort or "recent", since=since)
 
 
+def single_search_target(query: str, sort: TagSort | None, since: date | None) -> SearchTarget:
+    """Fungsi murni: target dari opsi `run --search`, kata kunci persis."""
+    return SearchTarget(query=validate_query(query), sort=sort or "recent", since=since)
+
+
+def only_one_target_option(tag: str | None, search: str | None) -> None:
+    """Fungsi murni: `--tag` dan `--search` tidak boleh dipakai bersamaan."""
+    if tag is not None and search is not None:
+        raise ConfigError("Pilih salah satu: --tag atau --search, tidak keduanya sekaligus.")
+
+
+def option_target(
+    tag: str | None, search: str | None, sort: TagSort | None, since: date | None
+) -> Target | None:
+    """Fungsi murni: target dari `--tag`/`--search`; None = pakai targets.yaml."""
+    only_one_target_option(tag, search)
+    if tag is not None:
+        return single_tag_target(tag, sort, since)
+    if search is not None:
+        return single_search_target(search, sort, since)
+    if sort is not None or since is not None:
+        raise ConfigError(
+            "--sort dan --since hanya bersama --tag atau --search; untuk targets.yaml isi "
+            "'sort:'/'since:' di file itu."
+        )
+    return None
+
+
 def export_choice(option: str | None, configured: ExportFormat | None) -> ExportFormat | None:
     """Fungsi murni: --export (sekali jalan) menang atas auto_export di settings.yaml."""
     if option is None:
@@ -168,34 +237,34 @@ def export_choice(option: str | None, configured: ExportFormat | None) -> Export
 
 
 def run_exports(
-    result: MultiRunResult, jobs: Sequence[TagJob]
-) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """Fungsi murni: (tag, post_id yang terlihat di run ini) per tag, urut sesuai jalannya run.
+    result: MultiRunResult, jobs: Sequence[Job]
+) -> tuple[tuple[Target, tuple[str, ...]], ...]:
+    """Fungsi murni: (target, post_id yang terlihat di run ini) per target, urut sesuai run.
 
-    Tag yang sama dua kali (mis. Terbaru + Teratas) digabung jadi satu, tanpa post_id dobel.
+    Target yang sama dua kali (mis. Terbaru + Teratas) digabung jadi satu, tanpa post_id dobel.
     """
-    tag_by_name = {job.target.name: job.target.tag for job in jobs}
+    target_by_name = {job.target.name: job.target for job in jobs}
     merged: dict[str, dict[str, None]] = {}
     for summary in result.summaries:
-        ids = merged.setdefault(tag_by_name[summary.target], {})
+        ids = merged.setdefault(summary.target, {})
         ids.update(dict.fromkeys(summary.post_ids))
-    return tuple((tag, tuple(ids)) for tag, ids in merged.items())
+    return tuple((target_by_name[name], tuple(ids)) for name, ids in merged.items())
 
 
 def plan_jobs(
-    targets: Sequence[TagTarget],
+    targets: Sequence[Target],
     settings: Settings,
     limit: int | None,
     rng: random.Random,
-) -> tuple[tuple[TagJob, ...], tuple[str, ...]]:
+) -> tuple[tuple[Job, ...], tuple[str, ...]]:
     """Fungsi murni: urutan acak, paling banyak max_targets_per_run. -> (jobs, dilewati)."""
     chosen, skipped = plan_targets(targets, settings.safety.max_targets_per_run, rng)
-    jobs = tuple(make_job(target, settings.tag_limits, limit) for target in chosen)
+    jobs = tuple(make_job(target, limits_for(target, settings), limit) for target in chosen)
     return jobs, tuple(target.name for target in skipped)
 
 
-def run_label(jobs: Sequence[TagJob]) -> str:
-    """Fungsi murni: isi kolom runs.target, mis. 'tag:foodthreads,tag:kuliner'."""
+def run_label(jobs: Sequence[Job]) -> str:
+    """Fungsi murni: isi kolom runs.target, mis. 'tag:foodthreads,search:salt bread'."""
     return ",".join(job.target.name for job in jobs)
 
 
@@ -239,12 +308,13 @@ def describe_run(summary: RunSummary) -> str:
     return "\n".join(lines)
 
 
-def export_path(tag: str | None, fmt: ExportFormat, now: datetime, from_run: bool = False) -> Path:
+def export_path(slug: str | None, fmt: ExportFormat, now: datetime, from_run: bool = False) -> Path:
     """Fungsi murni: data/exports/posts_foodthreads_2026-12-02T1300.csv.
 
+    `slug` dari target (`foodthreads`, `search-salt_bread`); None = semua target.
     `from_run`: export otomatis berisi hasil satu run saja -> akhiran `_run`.
     """
-    name = tag or "semua"
+    name = slug or "semua"
     suffix = "_run" if from_run else ""
     return EXPORTS_DIR / f"posts_{name}_{now.strftime('%Y-%m-%dT%H%M')}{suffix}.{fmt}"
 
@@ -275,45 +345,53 @@ def run_import(folders: Sequence[Path]) -> int:
     return 0
 
 
-def export_tag(fmt: ExportFormat, tag: str | None, output: Path | None = None) -> int:
-    """Tulis isi database (satu tag atau semua) ke file. -> jumlah baris (0 = tidak ditulis)."""
-    target = f"tag:{tag}" if tag else None
+def export_target(fmt: ExportFormat, target: Target | None, output: Path | None = None) -> int:
+    """Tulis isi database (satu target atau semua) ke file. -> jumlah baris (0 = tidak ditulis)."""
+    name = target.name if target else None
     with closing(connect()) as connection:
-        rows = fetch_for_export(connection, target)
+        rows = fetch_for_export(connection, name)
     if not rows:
-        print(f"Database kosong untuk {target or 'semua tag'}; tidak ada yang di-export.")
+        print(f"Database kosong untuk {name or 'semua target'}; tidak ada yang di-export.")
         return 0
-    path = write_export(rows, output or export_path(tag, fmt, datetime.now()), fmt)
+    slug = target.slug if target else None
+    path = write_export(rows, output or export_path(slug, fmt, datetime.now()), fmt)
     print(f"✅ {len(rows)} postingan di-export ke {path}")
     return len(rows)
 
 
-def run_export(fmt: ExportFormat, raw_tag: str | None, output: Path | None) -> int:
-    tag = normalize_tag(raw_tag) if raw_tag else None
-    return 0 if export_tag(fmt, tag, output) else 1
+def run_export(
+    fmt: ExportFormat, raw_tag: str | None, raw_search: str | None, output: Path | None
+) -> int:
+    only_one_target_option(raw_tag, raw_search)
+    target: Target | None = None
+    if raw_tag:
+        target = TagTarget(normalize_tag(raw_tag))
+    elif raw_search is not None:
+        target = SearchTarget(validate_query(raw_search))
+    return 0 if export_target(fmt, target, output) else 1
 
 
-def export_run_tag(fmt: ExportFormat, tag: str, post_ids: Sequence[str]) -> int:
-    """Tulis postingan yang terlihat di run ini untuk satu tag. -> jumlah baris."""
+def export_run_target(fmt: ExportFormat, target: Target, post_ids: Sequence[str]) -> int:
+    """Tulis postingan yang terlihat di run ini untuk satu target. -> jumlah baris."""
     with closing(connect()) as connection:
         rows = fetch_for_export(connection, post_ids=post_ids)
     if not rows:
-        print(f"tag:{tag}: tidak ada postingan di run ini; tidak ada yang di-export.")
+        print(f"{target.name}: tidak ada postingan di run ini; tidak ada yang di-export.")
         return 0
-    path = write_export(rows, export_path(tag, fmt, datetime.now(), from_run=True), fmt)
-    print(f"✅ tag:{tag}: {len(rows)} postingan dari run ini di-export ke {path}")
+    path = write_export(rows, export_path(target.slug, fmt, datetime.now(), from_run=True), fmt)
+    print(f"✅ {target.name}: {len(rows)} postingan dari run ini di-export ke {path}")
     return len(rows)
 
 
-def auto_export(fmt: ExportFormat, per_tag: Sequence[tuple[str, Sequence[str]]]) -> int:
-    """Export otomatis setelah run: satu file per tag, hanya hasil run ini.
+def auto_export(fmt: ExportFormat, per_target: Sequence[tuple[Target, Sequence[str]]]) -> int:
+    """Export otomatis setelah run: satu file per target, hanya hasil run ini.
 
     Gagal menulis -> 1, data tetap aman di database.
     """
     print(f"Export otomatis ({fmt}, hanya hasil run ini):")
     try:
-        for tag, post_ids in per_tag:
-            export_run_tag(fmt, tag, post_ids)
+        for target, post_ids in per_target:
+            export_run_target(fmt, target, post_ids)
     except OSError as error:
         log.error("Export otomatis gagal: %s", error)
         print(
@@ -368,7 +446,7 @@ def describe_cooldown(until: datetime) -> str:
 def run_guarded(
     settings: Settings,
     browser: BrowserName,
-    jobs: tuple[TagJob, ...],
+    jobs: tuple[Job, ...],
     skipped: tuple[str, ...],
     incremental: bool,
     export: ExportFormat | None = None,
@@ -430,6 +508,26 @@ def run_guarded(
     return 0
 
 
+def run_status(shown: int, db_path: Path = DB_PATH) -> int:
+    """`status`: hanya membaca database dan settings.yaml; tidak membuka browser.
+
+    Database yang belum ada TIDAK dibuat (status hanya melihat, tidak mengubah apa pun).
+    """
+    shown = runs_option(shown)
+    settings = load_settings()
+    if not db_path.exists():
+        print(
+            f"Belum ada database ({db_path}): belum pernah ada run.\n"
+            "Mulai dengan `uv run python -m scraper run --tag foodthreads --limit 10`."
+        )
+        return 0
+    with closing(connect(db_path)) as connection:
+        runs = recent_runs(connection, limit=MAX_SHOWN_RUNS)
+        stats = target_stats(connection)
+    print(status_report(now_local(), runs, stats, settings.safety, shown))
+    return 0
+
+
 def report_session(state: SessionState) -> int:
     print(describe_session(state))
     return 0 if state.logged_in else 1
@@ -441,19 +539,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "import-raw":
             return run_import(args.folders)
         if args.command == "export":
-            return run_export(args.format, args.tag, args.output)
+            return run_export(args.format, args.tag, args.search, args.output)
+        if args.command == "status":
+            return run_status(args.runs)
         settings = load_settings()
         browser: BrowserName = args.browser or settings.browser
         if args.command == "run":
             limit = limit_option(args.limit)
-            if args.tag is not None:
-                target = single_tag_target(args.tag, args.sort, args.since)
-                jobs, skipped = (make_job(target, settings.tag_limits, limit),), ()
-            elif args.sort is not None or args.since is not None:
-                raise ConfigError(
-                    "--sort dan --since hanya bersama --tag; untuk targets.yaml isi "
-                    "'sort:'/'since:' di file itu."
-                )
+            target = option_target(args.tag, args.search, args.sort, args.since)
+            if target is not None:
+                jobs, skipped = (make_job(target, limits_for(target, settings), limit),), ()
             else:
                 jobs, skipped = plan_jobs(load_targets(), settings, limit, random.Random())
             return run_guarded(

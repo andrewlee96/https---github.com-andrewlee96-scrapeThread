@@ -4,6 +4,7 @@
 - Database SQLite data/threads.db: tabel `posts`, anti-duplikat lewat post_id (Fase 5).
 - Export ke CSV/JSON di data/exports/ (Fase 5).
 - Riwayat run (tabel `runs`): kuota harian & cooldown setelah tanda bahaya (Fase 6).
+- Ringkasan per target untuk perintah `status` (Fase 9).
 Skema & keputusan: docs/specs/0002-database-and-export.md, docs/specs/0003-safety-layer.md.
 """
 
@@ -14,7 +15,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from scraper.collector import CapturedResponse
 from scraper.errors import DatabaseError, ParseError
@@ -22,6 +23,7 @@ from scraper.guard import RunOutcome, RunRecord
 from scraper.parser import Post, parse_search_page
 from scraper.paths import DB_PATH, RAW_DIR
 from scraper.settings import ExportFormat
+from scraper.status import TargetStats
 
 
 def run_dir_name(target_slug: str, started_at: datetime) -> str:
@@ -35,20 +37,49 @@ def new_run_dir(target_slug: str, started_at: datetime, root: Path = RAW_DIR) ->
     return path
 
 
+PageSource = Literal["graphql", "html"]
+
+
+@dataclass(frozen=True)
+class RawPageMeta:
+    """Metadata satu halaman mentah. Tanpa token sesi: hanya `variables` permintaan."""
+
+    friendly_name: str
+    status: int | None
+    url_path: str
+    variables: dict[str, Any] | None
+    target: str  # mis. 'search:salt bread'; dibaca `import-raw` sebelum nama folder
+    source: PageSource  # 'graphql' (respons query) atau 'html' (blok preloader, spec 0005)
+
+
+def graphql_meta(captured: CapturedResponse, target: str) -> RawPageMeta:
+    """Fungsi murni: metadata halaman dari respons GraphQL yang tertangkap."""
+    return RawPageMeta(
+        friendly_name=captured.friendly_name,
+        status=captured.status,
+        url_path=captured.url_path,
+        variables=captured.variables,
+        target=target,
+        source="graphql",
+    )
+
+
 def save_raw_page(
     run_dir: Path,
     index: int,
-    captured: CapturedResponse,
+    meta: RawPageMeta,
     payload: dict[str, Any],
     captured_at: datetime,
 ) -> Path:
-    """Simpan satu respons + metadata (tanpa token sesi) sebagai page_001.json, dst."""
+    """Simpan satu halaman + metadata (tanpa token sesi) sebagai page_001.json, dst."""
     record = {
-        "friendly_name": captured.friendly_name,
-        "status": captured.status,
-        "url_path": captured.url_path,
+        "friendly_name": meta.friendly_name,
+        "status": meta.status,
+        "url_path": meta.url_path,
         "captured_at": captured_at.isoformat(timespec="seconds"),
-        "variables": captured.variables,
+        "variables": meta.variables,
+        "target": meta.target,
+        "source": meta.source,
         "body": payload,
     }
     path = run_dir / f"page_{index:03d}.json"
@@ -57,7 +88,10 @@ def save_raw_page(
 
 
 def target_from_run_dir(name: str) -> str:
-    """Fungsi murni: '2026-12-02T121641_tag-foodthreads' -> 'tag:foodthreads'."""
+    """Fungsi murni: '2026-12-02T121641_tag-foodthreads' -> 'tag:foodthreads'.
+
+    Hanya untuk folder lama yang rekaman halamannya belum membawa `target`.
+    """
     _, _, slug = name.partition("_")
     kind, _, value = slug.partition("-")
     if not kind or not value:
@@ -322,12 +356,14 @@ def import_run_dir(connection: sqlite3.Connection, run_dir: Path) -> ImportResul
     """Masukkan ulang semua page_NNN.json dari satu folder run ke database.
 
     Berguna untuk data lama (mis. Fase 4) atau setelah parser diperbaiki.
-    Aman dijalankan berkali-kali: duplikat tidak bertambah.
+    Aman dijalankan berkali-kali: duplikat tidak bertambah. Target diambil dari
+    rekaman halaman (`target`); rekaman lama tanpa kolom itu memakai nama folder.
     """
-    target = target_from_run_dir(run_dir.name)
     pages = inserted = updated = unreadable = 0
     for page_file in sorted(run_dir.glob("page_*.json")):
         record = json.loads(page_file.read_text(encoding="utf-8"))
+        recorded = record.get("target") if isinstance(record, dict) else None
+        target = recorded if isinstance(recorded, str) else target_from_run_dir(run_dir.name)
         try:
             parsed = parse_search_page(record["body"], target, str(record["captured_at"]))
         except (ParseError, KeyError, TypeError):
@@ -387,14 +423,21 @@ def finish_run(
         )
 
 
+def _optional_time(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
 def _run_record(row: sqlite3.Row) -> RunRecord:
-    cooldown = row["cooldown_until"]
     return RunRecord(
         run_id=row["run_id"],
         target=row["target"],
         started_at=datetime.fromisoformat(row["started_at"]),
         outcome=row["outcome"],
-        cooldown_until=datetime.fromisoformat(cooldown) if cooldown else None,
+        cooldown_until=_optional_time(row["cooldown_until"]),
+        finished_at=_optional_time(row["finished_at"]),
+        message=row["message"],
+        unique_posts=row["unique_posts"],
+        new_posts=row["new_posts"],
     )
 
 
@@ -402,3 +445,26 @@ def recent_runs(connection: sqlite3.Connection, limit: int = 50) -> tuple[RunRec
     """Run terbaru dulu. 50 sudah jauh melebihi kuota harian + masa cooldown."""
     rows = connection.execute("SELECT * FROM runs ORDER BY run_id DESC LIMIT ?", (limit,))
     return tuple(_run_record(row) for row in rows)
+
+
+# --- Ringkasan per target (perintah `status`, docs/specs/0006) --------------------------
+
+
+def target_stats(connection: sqlite3.Connection) -> tuple[TargetStats, ...]:
+    """Jumlah postingan per `source_target`, postingan terbaru, dan kapan terakhir diambil."""
+    rows = connection.execute(
+        """
+        SELECT source_target, COUNT(*) AS posts, MAX(created_at) AS newest_post_at,
+               MAX(last_scraped_at) AS last_scraped_at
+        FROM posts GROUP BY source_target ORDER BY source_target
+        """
+    )
+    return tuple(
+        TargetStats(
+            target=row["source_target"],
+            posts=row["posts"],
+            newest_post_at=row["newest_post_at"],
+            last_scraped_at=row["last_scraped_at"],
+        )
+        for row in rows
+    )

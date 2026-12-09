@@ -21,9 +21,9 @@ from scraper.main import main
 from scraper.notify import DANGER_SOUND, notification_command, notify
 from scraper.parser import parse_search_page
 from scraper.runner import MultiRunResult, RunSummary
-from scraper.settings import Safety, Settings
+from scraper.settings import Limits, Safety, Settings
 from scraper.storage import connect, recent_runs, upsert_posts
-from scraper.targets import TagJob, TagTarget
+from scraper.targets import Job, SearchTarget, TagTarget, Target
 
 WIB = timezone(timedelta(hours=7))
 START = datetime(2026, 12, 2, 10, 0, tzinfo=WIB)
@@ -49,9 +49,10 @@ class World:
     run_calls: list[str]
     page: FakePage
     scenario: str = "login_wall"
-    targets: tuple[TagTarget, ...] = ()
-    jobs: tuple[TagJob, ...] = ()
+    targets: tuple[Target, ...] = ()
+    jobs: tuple[Job, ...] = ()
     seen: dict[str, tuple[str, ...]] = field(default_factory=dict)  # target -> post_id run ini
+    settings_override: Settings | None = None
 
     def runs(self) -> list[tuple[str, str | None]]:
         with closing(connect(self.db)) as connection:
@@ -89,7 +90,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     )
 
     def fake_run_targets(settings, browser, jobs, incremental=True):
-        state.run_calls.append(",".join(job.target.tag for job in jobs))
+        state.run_calls.append(",".join(job.target.name for job in jobs))
         state.jobs = jobs
         if state.scenario == "login_wall":
             # Jalur sungguhan runner + guard: halaman login muncul padahal sudah login.
@@ -106,9 +107,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
             None,
         )
 
-    monkeypatch.setattr(main_module, "connect", lambda: connect(state.db))
+    monkeypatch.setattr(main_module, "connect", lambda *_: connect(state.db))
     monkeypatch.setattr(main_module, "now_local", lambda: state.clock[0])
-    monkeypatch.setattr(main_module, "load_settings", lambda: Settings(browser="brave"))
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: state.settings_override or Settings(browser="brave")
+    )
     monkeypatch.setattr(main_module, "setup_logging", lambda command: tmp_path / "run.log")
     monkeypatch.setattr(
         main_module, "notify", lambda message, danger=False: state.notices.append((message, danger))
@@ -117,6 +120,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(main_module, "load_targets", lambda: state.targets)
     monkeypatch.setattr(runner_module, "LOGS_DIR", tmp_path / "logs")
     return state
+
+
+def world_settings(world: World, settings: Settings) -> None:
+    """Ganti Settings yang dibaca `main` (fixture `world` memakai bawaan)."""
+    world.settings_override = settings
 
 
 def test_login_wall_stops_run_and_blocks_until_cooldown_ends(
@@ -139,16 +147,32 @@ def test_login_wall_stops_run_and_blocks_until_cooldown_ends(
         world.clock[0] = START + later
         assert main(["run", "--tag", "foodthreads"]) == 1
         assert "masih cooldown" in capsys.readouterr().err
-    assert world.run_calls == ["foodthreads"]  # hanya run pertama
+    assert world.run_calls == ["tag:foodthreads"]  # hanya run pertama
     assert len(world.runs()) == 1  # penolakan tidak dicatat sebagai run
 
     # 3. Setelah cooldown selesai (pada jam operasi): boleh jalan lagi.
     world.clock[0] = (until + timedelta(days=1)).replace(hour=9, minute=0)
     assert main(["run", "--tag", "foodthreads"]) == 0
     assert "Selesai tag:foodthreads" in capsys.readouterr().out
-    assert world.run_calls == ["foodthreads", "foodthreads"]
+    assert world.run_calls == ["tag:foodthreads", "tag:foodthreads"]
     assert world.runs()[0] == ("ok", "tag:foodthreads")
     assert world.notices[-1] == ("Selesai 1 target: 20 postingan, 7 baru.", False)
+
+
+def test_status_reports_the_cooldown_after_a_login_wall(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fase 9: `status` memakai gerbang yang sama dengan `run`, tanpa membuka browser."""
+    assert main(["run", "--tag", "foodthreads"]) == 1
+    capsys.readouterr()
+    world.clock[0] = START + timedelta(hours=1)
+    assert main_module.run_status(5, world.db) == 0
+    out = capsys.readouterr().out
+    assert "Boleh run sekarang? ⛔ Tidak: masih cooldown" in out
+    assert "Cooldown:     AKTIF sampai" in out
+    assert "🛑 bahaya" in out
+    assert "Run #1 berhenti karena tanda bahaya: Threads mengarahkan ke halaman 'login'" in out
+    assert world.run_calls == ["tag:foodthreads"]  # status tidak menjalankan apa pun
 
 
 def test_daily_quota_counts_every_started_run(
@@ -306,7 +330,11 @@ def test_run_without_tag_processes_targets_in_one_quota_slot(
         TagTarget("resep"),
     )
     assert main(["run", "--limit", "15"]) == 0
-    assert sorted(job.target.tag for job in world.jobs) == ["foodthreads", "kuliner", "resep"]
+    assert sorted(job.target.name for job in world.jobs) == [
+        "tag:foodthreads",
+        "tag:kuliner",
+        "tag:resep",
+    ]
     assert {job.limits.max_posts for job in world.jobs} == {15}  # --limit menimpa semua
     runs = world.runs()
     assert len(runs) == 1  # satu run = satu jatah kuota
@@ -320,8 +348,8 @@ def test_target_max_posts_used_without_limit(world: World) -> None:
     world.scenario = "ok"
     world.targets = (TagTarget("kuliner", max_posts=10), TagTarget("resep"))
     assert main(["run"]) == 0
-    limits = {job.target.tag: job.limits.max_posts for job in world.jobs}
-    assert limits == {"kuliner": 10, "resep": 30}  # 30 = bawaan settings
+    limits = {job.target.name: job.limits.max_posts for job in world.jobs}
+    assert limits == {"tag:kuliner": 10, "tag:resep": 30}  # 30 = bawaan settings
 
 
 def test_targets_over_the_per_run_maximum_are_skipped(
@@ -505,3 +533,84 @@ def test_manual_export_of_empty_database(
 ) -> None:
     assert main(["export", "--tag", "kuliner"]) == 1
     assert "Database kosong" in capsys.readouterr().out
+
+
+# --- Pencarian kata kunci (spec 0005) ---------------------------------------------------
+
+
+def test_search_run_passes_the_gate_and_records_one_run(world: World) -> None:
+    world.scenario = "ok"
+    search_limits = Limits(max_posts=12, max_scrolls=60, max_minutes=9, stop_after_empty_scrolls=4)
+    settings = Settings(browser="brave", search_limits=search_limits)
+    world_settings(world, settings)
+    assert main(["run", "--search", "salt bread"]) == 0
+    (job,) = world.jobs
+    assert job.target == SearchTarget("salt bread")
+    assert job.target.url.endswith("?q=salt%20bread&serp_type=default&filter=recent")
+    assert job.limits == search_limits  # limits.search, bukan limits.tag
+    assert world.runs() == [("ok", "search:salt bread")]
+
+
+def test_search_top_and_limit_override(world: World) -> None:
+    world.scenario = "ok"
+    assert main(["run", "--search", "Salt Bread", "--sort", "top", "--limit", "7"]) == 0
+    (job,) = world.jobs
+    assert job.target == SearchTarget("Salt Bread", sort="top")
+    assert "filter=recent" not in job.target.url
+    assert job.limits.max_posts == 7
+
+
+def test_search_is_refused_during_cooldown(world: World) -> None:
+    assert main(["run", "--tag", "foodthreads"]) == 1  # halaman login -> cooldown
+    world.scenario = "ok"
+    assert main(["run", "--search", "salt bread"]) == 1
+    assert world.run_calls == ["tag:foodthreads"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["run", "--tag", "foodthreads", "--search", "salt bread"],
+        ["run", "--search", "   "],
+        ["run", "--search", "a" * 101],
+    ],
+)
+def test_bad_search_options_never_start_a_run(
+    world: World, argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.scenario = "ok"
+    assert main(argv) == 1
+    assert "Gagal:" in capsys.readouterr().err
+    assert world.run_calls == [] and world.runs() == []
+
+
+def test_mixed_targets_share_one_run_and_get_their_own_exports(
+    world: World, exports: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    food = _seed_posts(world, "tag:foodthreads", "tag_recent_scroll_1.json")
+    salt = _seed_posts(world, "search:salt bread", "keyword_recent_page_2.json")
+    world.targets = (TagTarget("foodthreads"), SearchTarget("salt bread"))
+    world.seen = {"tag:foodthreads": food[:3], "search:salt bread": salt[:4] + food[3:4]}
+    _with_auto_export(monkeypatch, "csv")
+    assert main(["run"]) == 0
+    assert len(world.run_calls) == 1
+    ((outcome, label),) = world.runs()
+    assert outcome == "ok"
+    assert sorted(str(label).split(",")) == ["search:salt bread", "tag:foodthreads"]
+    (food_file,) = exports.glob("posts_foodthreads_*_run.csv")
+    (salt_file,) = exports.glob("posts_search-salt_bread_*_run.csv")
+    assert _csv_ids(food_file) == set(food[:3])
+    # Postingan yang pertama ditemukan lewat tag tetap ikut file kata kunci run ini.
+    assert _csv_ids(salt_file) == set(salt[:4] + food[3:4])
+
+
+def test_manual_export_of_search_target(
+    world: World, exports: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    salt = _seed_posts(world, "search:salt bread", "keyword_recent_page_2.json")
+    _seed_posts(world, "tag:foodthreads")
+    assert main(["export", "--search", "salt bread"]) == 0
+    (path,) = exports.glob("posts_search-salt_bread_*.csv")
+    assert _csv_ids(path) == set(salt)
+    assert main(["export", "--tag", "foodthreads", "--search", "salt bread"]) == 1
+    assert "salah satu" in capsys.readouterr().err

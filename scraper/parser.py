@@ -6,7 +6,7 @@ Fase 5: pemetaan lengkap ke objek `Post` (`parse_search_page`).
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -17,6 +17,8 @@ from scraper.errors import ParseError
 SEARCH_QUERY_NAME = "BarcelonaSearchResultsRefetchableQuery"  # halaman berikutnya (scroll)
 SEARCH_FIRST_PAGE_NAME = "BarcelonaSearchResultsQuery"  # halaman pertama saat dibuka
 SEARCH_QUERY_NAMES = frozenset({SEARCH_QUERY_NAME, SEARCH_FIRST_PAGE_NAME})
+# Halaman 1 pencarian kata kunci tertanam di HTML, bukan respons `query` (spec 0005).
+SEARCH_PRELOADER_NAME = "BarcelonaSearchResultsQueryRelayPreloader"
 JSON_PREFIX = "for (;;);"
 RELAY_FLAG_PREFIX = "__relay_internal__"
 
@@ -102,6 +104,43 @@ def search_results(payload: Mapping[str, Any]) -> Mapping[str, Any]:
     if not isinstance(results, Mapping):
         raise ParseError("Tidak ada 'data.searchResults' di respons.")
     return cast(Mapping[str, Any], results)
+
+
+def _preloaded_result(value: object) -> Mapping[str, Any] | None:
+    """Cari objek `result` pertama yang berisi `data.searchResults` (tanpa rekursi dalam)."""
+    stack: list[object] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            mapping = cast(Mapping[str, Any], current)
+            result = mapping.get("result")
+            if isinstance(result, Mapping) and isinstance(
+                _mapping_at(result, "data").get("searchResults"), Mapping
+            ):
+                return cast(Mapping[str, Any], result)
+            stack.extend(reversed(list(mapping.values())))
+        elif isinstance(current, list):
+            stack.extend(reversed(cast(list[object], current)))
+    return None
+
+
+def preloaded_search_page(script_texts: Sequence[str]) -> dict[str, Any] | None:
+    """Halaman 1 pencarian kata kunci dari teks blok `<script type="application/json">`.
+
+    Hanya teks yang memuat penanda preloader yang dibaca. Hasilnya `{data, extensions}`,
+    bentuknya sama dengan respons `query`. None = tidak ditemukan atau tidak terbaca.
+    """
+    for text in script_texts:
+        if SEARCH_PRELOADER_NAME not in text:
+            continue
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        result = _preloaded_result(value)
+        if result is not None:
+            return {"data": result["data"], "extensions": result.get("extensions")}
+    return None
 
 
 def _post_of(edge: object) -> Mapping[str, Any] | None:

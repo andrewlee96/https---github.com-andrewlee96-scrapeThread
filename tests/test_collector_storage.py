@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from scraper.collector import CapturedResponse, is_graphql_url, tag_url
+from scraper.collector import CapturedResponse, is_graphql_url
 from scraper.errors import ConfigError
-from scraper.storage import new_run_dir, run_dir_name, save_raw_page
-from scraper.targets import normalize_tag
+from scraper.storage import graphql_meta, new_run_dir, run_dir_name, save_raw_page
+from scraper.targets import normalize_tag, tag_url
 
 
 @pytest.mark.parametrize("raw", ["foodthreads", "#FoodThreads", "  foodthreads  ", "food_123"])
@@ -65,7 +65,8 @@ def test_save_raw_page_keeps_only_safe_metadata(tmp_path: Path) -> None:
         variables={"query": "x"},
         text="{}",
     )
-    path = save_raw_page(run_dir, 1, captured, {"data": {}}, datetime(2026, 12, 2, 12, 0, 5))
+    meta = graphql_meta(captured, "tag:x")
+    path = save_raw_page(run_dir, 1, meta, {"data": {}}, datetime(2026, 12, 2, 12, 0, 5))
     assert path.name == "page_001.json"
     record = json.loads(path.read_text(encoding="utf-8"))
     assert set(record) == {
@@ -74,9 +75,12 @@ def test_save_raw_page_keeps_only_safe_metadata(tmp_path: Path) -> None:
         "url_path",
         "captured_at",
         "variables",
+        "target",
+        "source",
         "body",
     }
     assert record["body"] == {"data": {}}
+    assert (record["target"], record["source"]) == ("tag:x", "graphql")
 
 
 def test_run_dir_is_never_reused(tmp_path: Path) -> None:

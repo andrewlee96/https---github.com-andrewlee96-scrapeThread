@@ -5,6 +5,7 @@ import pytest
 from scraper.errors import ConfigError
 from scraper.settings import (
     DEFAULT_SETTINGS_PATH,
+    DEFAULT_TAG_LIMITS,
     Delays,
     HoursRange,
     Safety,
@@ -235,3 +236,23 @@ def test_invalid_auto_export(value: object) -> None:
 
 def test_project_settings_file_exports_csv_after_run() -> None:
     assert load_settings(DEFAULT_SETTINGS_PATH).auto_export == "csv"
+
+
+def test_search_limits_default_to_tag_defaults() -> None:
+    settings = parse_settings({"limits": {"tag": {"max_posts": 99}}})
+    assert settings.search_limits == DEFAULT_TAG_LIMITS
+
+
+def test_search_limits_are_read_and_validated() -> None:
+    settings = parse_settings({"limits": {"search": {"max_posts": 15, "max_scrolls": 80}}})
+    assert (settings.search_limits.max_posts, settings.search_limits.max_scrolls) == (15, 80)
+    assert settings.search_limits.max_minutes == DEFAULT_TAG_LIMITS.max_minutes
+    assert settings.tag_limits == DEFAULT_TAG_LIMITS
+    with pytest.raises(ConfigError, match="max_scrolls"):
+        parse_settings({"limits": {"search": {"max_scrolls": 101}}})
+
+
+def test_project_settings_file_has_search_limits() -> None:
+    settings = load_settings(DEFAULT_SETTINGS_PATH)
+    assert settings.search_limits.max_posts > 0
+    assert settings.search_limits.max_scrolls <= 100

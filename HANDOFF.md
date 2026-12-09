@@ -2,7 +2,8 @@
 
 > **Untuk sesi chat baru:** baca file ini dulu, lalu [AGENTS.md](AGENTS.md)
 > (aturan kode) dan [PLAN.md](PLAN.md) (rencana lengkap, bahasa Indonesia).
-> Terakhir diperbarui: **2026-12-02**, setelah **Fase 7 selesai** (jenis target tag).
+> Terakhir diperbarui: **2026-12-09**, setelah perintah **`status`** (Fase 9,
+> docs/specs/0006) dibangun. Cara tercepat melihat keadaan: `uv run python -m scraper status`.
 > Pengguna: pemula, berbahasa Indonesia; jelaskan langkah demi langkah.
 
 ---
@@ -30,11 +31,12 @@ CAPTCHA) — ini aturan tetap proyek, bukan sesuatu yang "belum sempat".
 | 4 | MVP scrape satu tag | ✅ selesai |
 | 5 | Parser lengkap, SQLite, incremental, export CSV/JSON | ✅ selesai |
 | 6 | Lapisan keamanan: cooldown, kuota harian, jam operasi, notifikasi | ✅ selesai |
-| 7 | Banyak target via `targets.yaml`, opsi `since` | ✅ selesai untuk **tag**; `profile`/`post` menunggu eksplorasi manual |
+| 7 | Banyak target via `targets.yaml`, opsi `since` | ✅ selesai untuk **tag** dan **kata kunci** (`search`); `profile`/`post` menunggu eksplorasi manual |
 | 8 | Jadwal otomatis (launchd) | ⏸ ditunda: pengguna menjalankan `run` secara manual dulu (keputusan 2026-12-02) |
-| 9 | Perawatan rutin + perintah `status` | ❌ belum |
+| 9 | Perawatan rutin + perintah `status` | 🟡 `status` ✅ (2026-12-09); panduan saat Threads berubah belum |
 
-**Langkah berikutnya: Fase 9** (perintah `status`, panduan perawatan; `README.md` sudah ada). Fase 8 dilewati dulu:
+**Langkah berikutnya:** sisa Fase 9 (panduan perawatan saat Threads berubah, di README).
+Fase 8 dilewati dulu:
 pengguna memilih menjalankan `run` secara **manual** (2026-12-02). Karena itu jam operasi
 dan kuota harian **dimatikan** di `settings.yaml` (`false`); cooldown setelah tanda bahaya
 tetap berlaku dan tidak bisa dimatikan. Nyalakan lagi sebelum Fase 8 (jadwal otomatis).
@@ -49,7 +51,7 @@ tetap berlaku dan tidak bisa dimatikan. Nyalakan lagi sebelum Fase 8 (jadwal oto
 | Login | Pengguna mengetik sendiri; skrip tidak pernah menyentuh password. Status login = ada cookie `sessionid` di threads.com (yang dicetak hanya nama cookie, tidak pernah nilainya) |
 | Target | Halaman tag `https://www.threads.com/search?q=<tag>&serp_type=tags&filter=recent` |
 | Cara ambil data | Tangkap respons GraphQL berdasarkan `fb_api_req_friendly_name`, bukan membaca HTML |
-| Git | Folder **belum** jadi repo git (`Git integration: off` di AGENTS.md). `.gitignore` sudah ada |
+| Git | Repo git dengan remote GitHub (`origin`). Cabang `main` (commit awal) dan `feat/keyword-search` (kata kunci, 2026-12-08). Commit/push hanya bila pengguna meminta. `browser_profile/`, `data/`, `logs/` di `.gitignore` |
 | Skill AI terpasang | `uv`, `ruff`, `playwright-cli`, `pytest-coverage` (di `.agents/skills/`). **`playwright-cli` tidak boleh dipakai untuk membuka threads.com asli** (melewati semua pengaman) |
 
 ## 4. Fakta teknis Threads yang sudah ditemukan (detail: `docs/specs/0001`)
@@ -58,6 +60,9 @@ tetap berlaku dan tidak bisa dimatikan. Nyalakan lagi sebelum Fase 8 (jadwal oto
   dan `BarcelonaSearchResultsRefetchableQuery` (ganti tab & tiap scroll).
   Alamatnya `/graphql/query` atau `/api/graphql`. Akar data: `data.searchResults`.
 - Postingan: `edges[i].node.thread.thread_items[0].post`; 20 per halaman.
+- Pencarian kata kunci (`serp_type=default`, spec 0005): 10 per halaman; halaman 1
+  TIDAK lewat `query`, tetapi tertanam di HTML (blok `BarcelonaSearchResultsQueryRelayPreloader`).
+  Blok `<script>` lain di halaman itu berisi token login, jadi HTML utuh tidak pernah dibaca.
 - **`variables.recent`** di form permintaan: `1` = Terbaru, `0` = Teratas. Threads
   **kadang memuat Teratas dulu** walau URL `filter=recent` → scraper menyaring
   setiap respons dengan `parser.search_sort_matches`.
@@ -93,6 +98,9 @@ uv run python -m scraper run --limit 10             # sama, max_posts 10 untuk s
 uv run python -m scraper import-raw [data/raw/<run>...]     # parse ulang data mentah ke database (tanpa browser)
 uv run python -m scraper export [--format csv|json] [--tag foodthreads]   # ke data/exports/ (tanpa browser)
 uv run python -m scraper run --tag foodthreads --export json|none   # timpa auto_export (settings: csv) sekali jalan
+uv run python -m scraper run --search "salt bread" --limit 20      # pencarian kata kunci (spec 0005)
+uv run python -m scraper status [--runs 10]                         # tanpa browser: boleh run? run terakhir,
+                                                    # postingan per target, peringatan (spec 0006)
 ```
 
 Opsi `--browser brave|chrome` tersedia di `check`, `login`, `run`.
@@ -102,22 +110,23 @@ Pemeriksaan kualitas (wajib lolos sebelum fase dianggap selesai):
 uv run ruff format . && uv run ruff check . && uv run pyright && uv run pytest --cov=scraper
 ```
 
-Status saat ini: **308 tes lolos**, ruff & pyright bersih. Cakupan 100% untuk
-`parser.py`, `guard.py`, `targets.py`, `settings.py`, `storage.py`, `notify.py`, `paths.py`, `errors.py`.
+Status saat ini: **443 tes lolos**, ruff & pyright bersih. Cakupan 100% untuk
+`parser.py`, `guard.py`, `targets.py`, `settings.py`, `status.py`, `storage.py`, `notify.py`, `paths.py`, `errors.py`.
 
 ## 6. Struktur kode (`scraper/`)
 
 | Modul | Isi | Jenis |
 |---|---|---|
-| `main.py` | CLI: `check`, `login`, `run`, `import-raw`, `export`; logging ke `logs/`. `plan_jobs` (acak + batas target), `run_guarded`: gerbang keamanan → catat run → cooldown/notifikasi → export otomatis (`auto_export` / `--export`, satu file `_run` per tag berisi hanya postingan run itu lewat `RunSummary.post_ids`, hanya run `ok`) | pinggir + murni |
+| `main.py` | CLI: `check`, `login`, `run`, `import-raw`, `export`, `status` (`run_status`: tanpa browser, tidak membuat database bila belum ada); logging ke `logs/`. `plan_jobs` (acak + batas target), `run_guarded`: gerbang keamanan → catat run → cooldown/notifikasi → export otomatis (`auto_export` / `--export`, satu file `_run` per tag berisi hanya postingan run itu lewat `RunSummary.post_ids`, hanya run `ok`) | pinggir + murni |
 | `runner.py` | `run_targets`: buka browser sekali, cek login, lalu tiap target [jeda antar target + cek jam (mulai target ke-2) → buka URL → loop: drain respons → saring urutan → simpan mentah + DB → cek bahaya & berhenti (incremental, `since`, ...) → scroll] | pinggir |
 | `browser.py` | Buka Brave/Chrome: profil sementara (`read_page_title`) atau profil tetap (`open_profile_browser`), `no_viewport=True` | pinggir |
 | `login.py` | `run_login`, `run_session_check`, `session_state` (murni) | pinggir + murni |
 | `collector.py` | `tag_url`, listener respons GraphQL di level BrowserContext, `drain` | pinggir |
 | `human.py` | Jeda acak, scroll 2–4 putaran roda 250–600 px, jeda baca ±15%, `is_near_bottom` | pinggir + murni |
 | `guard.py` | `url_danger`, `status_danger`, `Progress`, `stop_reason`, `next_empty_scrolls`, `page_fully_known`, `health_danger`, `next_failed_in_row`; gerbang: `RunRecord`, `history_from_runs`, `gate_reason`, `pick_cooldown_until`, `active_hours_reason`; Fase 7: `plan_targets`, `since_start`, `page_older_than` | **murni** |
+| `status.py` | Teks perintah `status`: `describe_gate` (memakai `gate_reason` yang sama dengan `run`), `describe_runs`, `describe_targets`, `status_warnings`, `status_report`; `TargetStats` | **murni** |
 | `parser.py` | `friendly_name`, `request_variables`, `compact_variables`, `parse_body`, `search_sort_matches`, `Post`, `parse_post`, `parse_search_page` | **murni** |
-| `storage.py` | Data mentah, SQLite (`connect` + `migrate`, `upsert_posts`, `known_post_ids`), riwayat run (`start_run`, `finish_run`, `recent_runs`), `import_run_dir`, export CSV/JSON | pinggir + murni |
+| `storage.py` | Data mentah, SQLite (`connect` + `migrate`, `upsert_posts`, `known_post_ids`), riwayat run (`start_run`, `finish_run`, `recent_runs` → `RunRecord` lengkap dengan pesan & jumlah), `target_stats`, `import_run_dir`, export CSV/JSON | pinggir + murni |
 | `notify.py` | Notifikasi macOS lewat `osascript` (teks sebagai argumen); gagal → peringatan di log saja | pinggir + murni |
 | `settings.py` | Baca & validasi `config/settings.yaml` → `Settings` (frozen) | murni + baca file |
 | `targets.py` | Baca & validasi `config/targets.yaml` → `TagTarget`; `normalize_tag`, `make_job` (batas final per target) | murni + baca file |
@@ -162,21 +171,18 @@ atau data tidak muncul sama sekali) → berhenti, screenshot ke `logs/danger_*.p
 macOS berbunyi, tidak diulang. Selama cooldown `run` langsung ditolak tanpa
 membuka browser. Tidak ada opsi untuk melewati cooldown (sengaja).
 
-Data (semua di `.gitignore`):
-- `data/threads.db` — **57 postingan** `tag:foodthreads` (1–2 Des 2026). Masih
-  versi 1; otomatis naik ke **versi 2** (tambah tabel `runs`, postingan tidak
-  berubah) saat perintah berikutnya membuka database. Migrasi sudah dicoba pada
-  salinan: 57 postingan utuh.
-- `data/exports/posts_foodthreads_2026-12-02T1223.csv` — 57 baris, 18 kolom,
-  UTF-8 BOM, termasuk `created_at_local` (WIB).
-- `data/raw/` — 4 folder run 2026-12-02: `…T121154` dan `…T121321` kosong
-  (uji coba gagal, boleh dihapus pengguna), `…T121503` (berisi 1 halaman
-  Teratas + 1 Terbaru), `…T121641` (bersih, 2 halaman Terbaru).
+Data (semua di `.gitignore`; angka terbaru selalu bisa dilihat lewat `status`):
+- `data/threads.db` (versi 2) — **370 postingan** per 2026-12-09: `tag:foodthreads` 191,
+  `tag:momthreads` 20, `search:bakery` 49, `search:salt bread` 41, `search:matcha` 38,
+  `search:pistachio` 31. Tabel `runs` berisi 8 run, semuanya `ok`, tanpa cooldown.
+- `data/exports/` — CSV per run (akhiran `_run`) dan export manual.
+- `data/raw/` — satu folder per target per run (2–8 Des 2026).
 - `logs/run_*.log` — log tiap run.
 
-Riwayat akses ke Threads asli dengan akun cadangan: **4 run kecil (±1 menit)
-pada 2026-12-02 12:11–12:17 WIB**, ditambah beberapa `check`/`check --session`.
-Tidak ada tanda bahaya. Aturan: uji coba langsung harus sedikit & kecil
+Riwayat akses ke Threads asli dengan akun cadangan: 4 run kecil pada 2026-12-02
+12:11–12:17 WIB (sebelum tabel `runs`), lalu 8 run tercatat (2 Des: 2 run tag;
+3 Des: 3 run kata kunci; 8 Des: 3 run kata kunci, ≤ 2 menit masing-masing),
+ditambah beberapa `check`/`check --session`. Tidak ada tanda bahaya. Aturan: uji coba langsung harus sedikit & kecil
 (`--limit`), paling banyak beberapa per hari. Run sebelum Fase 6 **tidak**
 tercatat di tabel `runs` (kuota harian mulai dihitung dari run berikutnya).
 Fase 6 dikerjakan **tanpa** membuka Threads sama sekali.
@@ -198,6 +204,16 @@ lagi sebelum tiap target, satu run = satu jatah kuota, `since` (file & `--since`
 `max_posts` per target, `enabled: false`. Detail: [docs/specs/0004](docs/specs/0004-multi-target.md).
 `run_targets` sudah dicoba dengan browser palsu yang memutar ulang fixture (di luar
 test suite); **belum** dicoba di Threads sungguhan dengan >1 target.
+- [x] Jenis target `search` (kata kunci, 2026-12-03, [docs/specs/0005](docs/specs/0005-keyword-search.md)):
+      `run --search "salt bread"`, `type: search` di targets.yaml, `limits.search`,
+      `export --search`. Halaman 1 (4 postingan) dibaca dari blok preloader HTML lewat
+      `collector.read_preloader_scripts` + `parser.preloaded_search_page`; halaman
+      berikutnya dari `BarcelonaSearchResultsRefetchableQuery` (10 per halaman).
+      Rekaman `page_NNN.json` kini membawa `target` dan `source` (`html`/`graphql`).
+- [x] Uji langsung kecil (2026-12-03 02:24 WIB, run 3, `--limit 10`): `page_001.json`
+      `"source": "html"` 4 postingan, halaman 2–3 dari `query` (`recent: 1`), 19 postingan unik,
+      tanpa peringatan, tanpa token di data mentah, export CSV 19 baris. Halaman 2 `query`
+      ternyata **mengulang 4 postingan halaman 1** (ditangani anti-duplikat `post_id`).
 - [ ] Jenis target `profile` (`@username`) dan `post` (+ balasan) + `limits.profile`:
       **pengguna** perlu eksplorasi DevTools dulu di Brave pribadi (seperti Fase 2):
       friendly name, contoh JSON → `tests/fixtures/`. Saat ini ditolak dengan pesan jelas.
@@ -209,8 +225,11 @@ test suite); **belum** dicoba di Threads sungguhan dengan >1 target.
 - [ ] Butuh keputusan pengguna: **seberapa sering** (PLAN bagian 8 no. 3).
 
 ### Fase 9 — Perawatan
-- [ ] Perintah `status`: ringkasan run terakhir, jumlah data, error, status cooldown
-      (datanya sudah ada di tabel `runs`: `storage.recent_runs` + `guard.history_from_runs`).
+- [x] Perintah `status` (2026-12-09, [docs/specs/0006](docs/specs/0006-status-command.md)):
+      boleh run sekarang? (gerbang yang sama dengan `run`), `--runs N` run terakhir,
+      postingan per target, peringatan (bahaya/error terakhir, run `ok` tanpa postingan,
+      run `running` yang tidak pernah selesai). Dicoba pada database asli: 370 postingan,
+      8 run, tanpa peringatan. Tidak membuka browser.
 - [ ] Panduan saat Threads berubah (parser 0 postingan → ambil contoh JSON baru → perbarui parser + tes).
 - [x] `README.md` panduan penggunaan (manual run, jumlah postingan, target tag, export, ganti akun, cooldown). Dibuat 2026-12-02.
 
@@ -224,7 +243,10 @@ test suite); **belum** dicoba di Threads sungguhan dengan >1 target.
 
 ## 9. Hal yang perlu diingat sesi berikutnya
 
-- Bahasa percakapan: **Indonesia**; pengguna pemula → instruksi klik demi klik.
+- Bahasa percakapan: dokumen & pesan CLI berbahasa **Indonesia**; pada sesi 2026-12-09
+  pengguna menulis dalam bahasa Inggris, jadi ikuti bahasa yang dipakai pengguna.
+  Pengguna pemula → instruksi langkah demi langkah.
+- Awal sesi: jalankan `uv run python -m scraper status` untuk melihat keadaan terkini.
 - Perintah interaktif (`login`) harus dijalankan **pengguna sendiri** di terminal.
 - Jangan membuka threads.com dengan alat lain selain scraper ini; jangan
   menjalankan run langsung berkali-kali hanya untuk debugging — pakai data di
@@ -244,4 +266,6 @@ test suite); **belum** dicoba di Threads sungguhan dengan >1 target.
 | [docs/specs/0002-database-and-export.md](docs/specs/0002-database-and-export.md) | Skema SQLite, aturan upsert, incremental, export, import-raw |
 | [docs/specs/0003-safety-layer.md](docs/specs/0003-safety-layer.md) | Gerbang run, tanda bahaya, cooldown, kuota, tabel `runs`, notifikasi |
 | [docs/specs/0004-multi-target.md](docs/specs/0004-multi-target.md) | `targets.yaml`, satu run banyak target, aturan `since` |
+| [docs/specs/0005-keyword-search.md](docs/specs/0005-keyword-search.md) | Target kata kunci (`search`): halaman 1 dari blok preloader HTML |
+| [docs/specs/0006-status-command.md](docs/specs/0006-status-command.md) | Perintah `status`: isi, peringatan, aturan |
 | `HANDOFF.md` (file ini) | Status terkini & daftar pekerjaan berikutnya |

@@ -19,11 +19,13 @@ from scraper.storage import (
     EXPORT_COLUMNS,
     POSTS_SCHEMA,
     SCHEMA_VERSION,
+    RawPageMeta,
     connect,
     count_posts,
     csv_cell,
     fetch_for_export,
     finish_run,
+    graphql_meta,
     import_run_dir,
     known_post_ids,
     migrate,
@@ -161,7 +163,8 @@ def test_import_run_dir_is_idempotent(db: sqlite3.Connection, tmp_path: Path) ->
     for index, name in enumerate(("tag_recent_scroll_1.json", "tag_recent_scroll_2.json"), 1):
         payload = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
         captured = CapturedResponse("BarcelonaSearchResultsRefetchableQuery", 200, "/", None, "")
-        save_raw_page(run_dir, index, captured, payload, datetime(2026, 12, 2, 12, 17, index))
+        meta = graphql_meta(captured, "tag:foodthreads")
+        save_raw_page(run_dir, index, meta, payload, datetime(2026, 12, 2, 12, 17, index))
     shutil.copy(run_dir / "page_001.json", run_dir / "page_003.json")
     (run_dir / "page_004.json").write_text(json.dumps({"body": {"rusak": 1}}), encoding="utf-8")
 
@@ -242,3 +245,59 @@ def test_export_rows_have_local_time(db: sqlite3.Connection) -> None:
     row = fetch_for_export(db)[0]
     assert set(row) == set(EXPORT_COLUMNS)
     assert len(row["created_at_local"]) == 19
+
+
+def _write_page(run_dir: Path, index: int, record: dict) -> None:
+    (run_dir / f"page_{index:03d}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_import_search_run_reads_target_from_records(
+    db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    run_dir = new_run_dir("search-salt_bread", datetime(2026, 12, 3, 9, 0, 0), root=tmp_path)
+    html_meta = RawPageMeta(
+        "BarcelonaSearchResultsQueryRelayPreloader",
+        None,
+        "/search",
+        None,
+        "search:salt bread",
+        "html",
+    )
+    page_1 = json.loads((FIXTURES / "keyword_recent_page_1.json").read_text(encoding="utf-8"))
+    save_raw_page(run_dir, 1, html_meta, page_1, datetime(2026, 12, 3, 9, 0, 5))
+    record = json.loads((run_dir / "page_001.json").read_text(encoding="utf-8"))
+    assert (record["source"], record["variables"], set(record["body"])) == (
+        "html",
+        None,
+        {"data", "extensions"},
+    )
+    page_2 = json.loads((FIXTURES / "keyword_recent_page_2.json").read_text(encoding="utf-8"))
+    captured = CapturedResponse("BarcelonaSearchResultsRefetchableQuery", 200, "/", None, "")
+    save_raw_page(
+        run_dir, 2, graphql_meta(captured, "search:salt bread"), page_2, datetime(2026, 12, 3, 9, 1)
+    )
+    result = import_run_dir(db, run_dir)
+    assert (result.pages, result.unreadable_pages) == (2, 0)
+    assert count_posts(db, "search:salt bread") == result.inserted > 4
+    assert count_posts(db, "search:salt_bread") == 0  # bukan dari nama folder
+
+
+def test_import_old_tag_run_without_target_in_records(
+    db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    run_dir = new_run_dir("tag-foodthreads", datetime(2026, 12, 2, 12, 16, 41), root=tmp_path)
+    payload = json.loads((FIXTURES / "tag_recent_scroll_1.json").read_text(encoding="utf-8"))
+    _write_page(  # bentuk rekaman sebelum spec 0005: tanpa `target` dan `source`
+        run_dir,
+        1,
+        {
+            "friendly_name": "x",
+            "status": 200,
+            "url_path": "/",
+            "captured_at": "2026-12-02T12:17:00",
+            "variables": None,
+            "body": payload,
+        },
+    )
+    assert import_run_dir(db, run_dir).inserted == 20
+    assert count_posts(db, "tag:foodthreads") == 20

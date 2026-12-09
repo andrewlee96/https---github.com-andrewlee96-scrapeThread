@@ -122,6 +122,7 @@ scraping threads/
 │   ├── targets.py           ← membaca config/targets.yaml → daftar TagTarget
 │   ├── guard.py             ← HANYA memutuskan: kuota habis? tanda bahaya? masih
 │   │                          cooldown? (fungsi murni, tanpa membuka file/browser)
+│   ├── status.py            ← teks ringkasan perintah `status` (fungsi murni)
 │   ├── errors.py            ← semua exception proyek (GuardTripped, ParseError, ConfigError)
 │   ├── storage.py           ← simpan ke SQLite, cegah duplikat, export,
 │   │                          riwayat run (kuota harian & cooldown)
@@ -372,6 +373,12 @@ yang membuka browser dan menyelesaikannya secara manual.
 - **Selesai bila:** berjalan sendiri 3 hari berturut-turut tanpa intervensi.
 
 ### Fase 9 — Perawatan rutin
+> **`status` selesai 2026-12-09** ([`docs/specs/0006`](docs/specs/0006-status-command.md)):
+> boleh run sekarang? (gerbang yang sama dengan `run`), run terakhir (`--runs N`),
+> jumlah postingan per target, peringatan (bahaya/error terakhir, run `ok` tanpa
+> postingan, run yang tidak pernah selesai). Tanpa browser. **Belum:** panduan perawatan
+> saat Threads berubah.
+
 - Threads akan mengubah struktur datanya sewaktu-waktu → gejalanya: parser
   menghasilkan 0 postingan. `uv run python -m scraper status` menampilkan ringkasan
   run terakhir (jumlah data, error, status cooldown).

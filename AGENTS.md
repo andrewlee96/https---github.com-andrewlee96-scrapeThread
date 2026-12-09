@@ -28,7 +28,7 @@ uv run python -m scraper run --tag foodthreads --export json|none   # Override s
 uv run python -m scraper run [--limit 10]   # All active targets in config/targets.yaml: shuffled, max 5, one browser session, one quota slot
 uv run python -m scraper run --tag foodthreads --since 2026-11-01   # Stop once a full page is older than the date
 uv run python -m scraper export --format csv                 # Export to data/exports/
-uv run python -m scraper status      # Last run summary and cooldown state
+uv run python -m scraper status [--runs 5]   # No browser: can `run` start now (same gate), last runs, posts per target, warnings (docs/specs/0006)
 uv run pytest                        # Test
 uv run pytest --cov=scraper          # Test with coverage
 uv run ruff check . && uv run ruff format .   # Lint + format
@@ -41,7 +41,7 @@ Stored in `docs/specs/`. Format: `docs/specs/NNNN-title.md`.
 
 ## Rules
 
-- Functional core, imperative shell: `parser`, `guard` decisions, and quota math are pure functions; browser, SQLite, files, sleeps, and notifications live at the edges (`browser.py`, `login.py`, `human.py`, `collector.py`, `storage.py`, `notify.py`, `runner.py`, `main.py`). `guard.py` only returns a verdict; `runner.py`/`main.py` act on it (screenshot, cooldown state via `storage.py`, alert via `notify.py`).
+- Functional core, imperative shell: `parser`, `guard` decisions, `status` report text, and quota math are pure functions; browser, SQLite, files, sleeps, and notifications live at the edges (`browser.py`, `login.py`, `human.py`, `collector.py`, `storage.py`, `notify.py`, `runner.py`, `main.py`). `guard.py` only returns a verdict; `runner.py`/`main.py` act on it (screenshot, cooldown state via `storage.py`, alert via `notify.py`).
 - Data is immutable: `@dataclass(frozen=True)` for `Post`, targets, and settings; tuples over lists in returned data; module level names are constants only, no shared mutable state.
 - Prefer plain functions and composition over classes; use a class only where a library needs one.
 - Type hints on every function and dataclass; pyright in basic mode must pass. Use `X | None` explicitly, never an implicit `None`.
@@ -58,7 +58,7 @@ Stored in `docs/specs/`. Format: `docs/specs/NNNN-title.md`.
 - Keep live test runs few and small (`--limit`), a handful per day at most; the scraper account is the user's real secondary account.
 - Never hardcode the browser: always go through `settings.browser` and `browser.launch_options`. If Brave breaks after an update, the fix is switching to `chrome` in settings, not browser specific hacks.
 - Tests use pytest with saved JSON in `tests/fixtures/`; no test ever touches live threads.com.
-- Coverage target is 100% for the pure modules only (`parser.py`, `guard.py`, `targets.py`, `settings.py`, quota math). Do not chase 100% on browser edge modules (`browser.py`, `login.py`, `human.py`, `collector.py`) by mocking Playwright deeply; keep them thin instead.
+- Coverage target is 100% for the pure modules only (`parser.py`, `guard.py`, `targets.py`, `settings.py`, `status.py`, quota math). Do not chase 100% on browser edge modules (`browser.py`, `login.py`, `human.py`, `collector.py`) by mocking Playwright deeply; keep them thin instead.
 - Never open live threads.com with the `playwright-cli` skill or any tool other than the scraper itself: it bypasses the quotas, random delays, and guard stop. Use `playwright-cli` only on local files or other sites. Exploring threads.com (PLAN.md Fase 2) is done by the human in their own Brave.
 - Create `.gitignore` (`browser_profile/`, `data/`, `logs/`, `.venv/`) before anything creates `browser_profile/`.
 - Folder layout follows PLAN.md section 3: one flat `scraper/` package, one module per responsibility, specs in `docs/specs/`. Update PLAN.md section 3 when the layout changes.
@@ -73,7 +73,7 @@ Stored in `docs/specs/`. Format: `docs/specs/NNNN-title.md`.
 
 ## Git
 
-- integration: off
+- Git repo with a GitHub remote (`origin`); `main` plus feature branches (e.g. `feat/keyword-search`). No CI. Commit or push only when the user asks; never commit `browser_profile/`, `data/`, or `logs/`.
 
 ## Agent skills
 

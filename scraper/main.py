@@ -4,7 +4,8 @@
 kunci (docs/specs/0005); `run` tanpa keduanya menjalankan target di
 config/targets.yaml (Fase 7, docs/specs/0004). Keduanya dijaga lapisan keamanan Fase 6
 (docs/specs/0003): sebelum mulai dicek cooldown, jam operasi, dan kuota harian; tanda
-bahaya memasang cooldown dan mengirim notifikasi. Perintah `status` menyusul di Fase 9.
+bahaya memasang cooldown dan mengirim notifikasi. `status` (Fase 9, docs/specs/0006)
+meringkas riwayat run, isi database, dan apakah `run` boleh jalan sekarang, tanpa browser.
 """
 
 import argparse
@@ -23,7 +24,7 @@ from scraper.guard import gate_reason, history_from_runs, pick_cooldown_until, p
 from scraper.login import SessionState, run_login, run_session_check
 from scraper.notify import notify
 from scraper.parser import TagSort
-from scraper.paths import EXPORTS_DIR, LOGS_DIR, RAW_DIR
+from scraper.paths import DB_PATH, EXPORTS_DIR, LOGS_DIR, RAW_DIR
 from scraper.runner import MultiRunResult, RunSummary, run_targets
 from scraper.settings import (
     EXPORT_FORMATS,
@@ -34,6 +35,7 @@ from scraper.settings import (
     load_settings,
     parse_limit,
 )
+from scraper.status import DEFAULT_SHOWN_RUNS, MAX_SHOWN_RUNS, status_report
 from scraper.storage import (
     ImportResult,
     connect,
@@ -43,6 +45,7 @@ from scraper.storage import (
     import_run_dir,
     recent_runs,
     start_run,
+    target_stats,
     write_export,
 )
 from scraper.targets import (
@@ -165,7 +168,27 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--tag", default=None, help="hanya tag ini (kosong = semua)")
     export.add_argument("--search", default=None, help="hanya kata kunci ini (kosong = semua)")
     export.add_argument("--output", type=Path, default=None, help="lokasi file hasil")
+
+    status = commands.add_parser(
+        "status",
+        help="Ringkasan: boleh run sekarang? (cooldown, jam, kuota), run terakhir, isi "
+        "database, peringatan. Tanpa membuka browser.",
+    )
+    status.add_argument(
+        "--runs",
+        type=int,
+        default=DEFAULT_SHOWN_RUNS,
+        help=f"jumlah run terakhir yang ditampilkan (1–{MAX_SHOWN_RUNS}, "
+        f"bawaan {DEFAULT_SHOWN_RUNS})",
+    )
     return parser
+
+
+def runs_option(shown: int) -> int:
+    """Fungsi murni: `status --runs` harus 1 sampai MAX_SHOWN_RUNS."""
+    if not 1 <= shown <= MAX_SHOWN_RUNS:
+        raise ConfigError(f"--runs harus antara 1 dan {MAX_SHOWN_RUNS} (diberikan: {shown}).")
+    return shown
 
 
 def limit_option(limit: int | None) -> int | None:
@@ -485,6 +508,26 @@ def run_guarded(
     return 0
 
 
+def run_status(shown: int, db_path: Path = DB_PATH) -> int:
+    """`status`: hanya membaca database dan settings.yaml; tidak membuka browser.
+
+    Database yang belum ada TIDAK dibuat (status hanya melihat, tidak mengubah apa pun).
+    """
+    shown = runs_option(shown)
+    settings = load_settings()
+    if not db_path.exists():
+        print(
+            f"Belum ada database ({db_path}): belum pernah ada run.\n"
+            "Mulai dengan `uv run python -m scraper run --tag foodthreads --limit 10`."
+        )
+        return 0
+    with closing(connect(db_path)) as connection:
+        runs = recent_runs(connection, limit=MAX_SHOWN_RUNS)
+        stats = target_stats(connection)
+    print(status_report(now_local(), runs, stats, settings.safety, shown))
+    return 0
+
+
 def report_session(state: SessionState) -> int:
     print(describe_session(state))
     return 0 if state.logged_in else 1
@@ -497,6 +540,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_import(args.folders)
         if args.command == "export":
             return run_export(args.format, args.tag, args.search, args.output)
+        if args.command == "status":
+            return run_status(args.runs)
         settings = load_settings()
         browser: BrowserName = args.browser or settings.browser
         if args.command == "run":

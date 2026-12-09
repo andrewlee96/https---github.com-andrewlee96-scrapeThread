@@ -414,6 +414,25 @@ Jika terjadi:
 Pesan `⛔ Run ditolak: masih cooldown ...` berarti tunggu sampai waktu yang tertera.
 Jangan mengakalinya. Cooldown tidak bisa dimatikan di pengaturan.
 
+### Cek keadaan kapan saja: `status`
+
+```bash
+uv run python -m scraper status            # tanpa membuka browser, aman kapan saja
+uv run python -m scraper status --runs 10  # tampilkan 10 run terakhir (bawaan 5)
+```
+
+Isinya:
+
+1. **Boleh run sekarang?** `✅ Ya` atau `⛔ Tidak: <alasan>` (cooldown, jam operasi,
+   kuota). Ini pengecekan yang sama persis dengan `run`.
+2. **Run terakhir**: waktu mulai, hasil (`✅ ok`, `🛑 bahaya`, `❌ error`,
+   `⏹ dibatalkan`, `⏳ belum selesai`), jumlah postingan, lama, alasan berhenti.
+3. **Database**: jumlah postingan per tag/kata kunci, postingan terbaru, kapan
+   terakhir diambil.
+4. **Perlu diperhatikan**: muncul hanya bila ada masalah, mis. run terakhir kena
+   tanda bahaya, run selesai tanpa satu pun postingan (tanda Threads mengubah
+   struktur datanya), atau run yang tidak pernah selesai (laptop sleep/terminal ditutup).
+
 Berhenti **normal** (batas postingan/scroll/waktu tercapai, data habis) bukan tanda
 bahaya dan tidak memicu cooldown.
 
@@ -442,6 +461,7 @@ kali dalam menit yang sama akan menimpa file pertama.
 ## 9. Ringkasan perintah
 
 ```bash
+uv run python -m scraper status                   # boleh run? run terakhir, isi database
 uv run python -m scraper check --session          # masih login?
 uv run python -m scraper login                    # login manual (sekali / ganti akun)
 uv run python -m scraper run --tag foodthreads --limit 30   # scrape satu tag
@@ -454,4 +474,4 @@ open data/exports                                 # buka folder hasil
 uv run python -m scraper import-raw               # bangun ulang database dari data/raw/
 ```
 
-Alur harian: `check --session` → `run` (CSV otomatis dibuat) → `open data/exports`.
+Alur harian: `status` → `check --session` → `run` (CSV otomatis dibuat) → `open data/exports`.

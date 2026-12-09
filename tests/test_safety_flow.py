@@ -107,7 +107,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
             None,
         )
 
-    monkeypatch.setattr(main_module, "connect", lambda: connect(state.db))
+    monkeypatch.setattr(main_module, "connect", lambda *_: connect(state.db))
     monkeypatch.setattr(main_module, "now_local", lambda: state.clock[0])
     monkeypatch.setattr(
         main_module, "load_settings", lambda: state.settings_override or Settings(browser="brave")
@@ -157,6 +157,22 @@ def test_login_wall_stops_run_and_blocks_until_cooldown_ends(
     assert world.run_calls == ["tag:foodthreads", "tag:foodthreads"]
     assert world.runs()[0] == ("ok", "tag:foodthreads")
     assert world.notices[-1] == ("Selesai 1 target: 20 postingan, 7 baru.", False)
+
+
+def test_status_reports_the_cooldown_after_a_login_wall(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fase 9: `status` memakai gerbang yang sama dengan `run`, tanpa membuka browser."""
+    assert main(["run", "--tag", "foodthreads"]) == 1
+    capsys.readouterr()
+    world.clock[0] = START + timedelta(hours=1)
+    assert main_module.run_status(5, world.db) == 0
+    out = capsys.readouterr().out
+    assert "Boleh run sekarang? ⛔ Tidak: masih cooldown" in out
+    assert "Cooldown:     AKTIF sampai" in out
+    assert "🛑 bahaya" in out
+    assert "Run #1 berhenti karena tanda bahaya: Threads mengarahkan ke halaman 'login'" in out
+    assert world.run_calls == ["tag:foodthreads"]  # status tidak menjalankan apa pun
 
 
 def test_daily_quota_counts_every_started_run(

@@ -4,6 +4,7 @@
 - Database SQLite data/threads.db: tabel `posts`, anti-duplikat lewat post_id (Fase 5).
 - Export ke CSV/JSON di data/exports/ (Fase 5).
 - Riwayat run (tabel `runs`): kuota harian & cooldown setelah tanda bahaya (Fase 6).
+- Ringkasan per target untuk perintah `status` (Fase 9).
 Skema & keputusan: docs/specs/0002-database-and-export.md, docs/specs/0003-safety-layer.md.
 """
 
@@ -22,6 +23,7 @@ from scraper.guard import RunOutcome, RunRecord
 from scraper.parser import Post, parse_search_page
 from scraper.paths import DB_PATH, RAW_DIR
 from scraper.settings import ExportFormat
+from scraper.status import TargetStats
 
 
 def run_dir_name(target_slug: str, started_at: datetime) -> str:
@@ -421,14 +423,21 @@ def finish_run(
         )
 
 
+def _optional_time(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
 def _run_record(row: sqlite3.Row) -> RunRecord:
-    cooldown = row["cooldown_until"]
     return RunRecord(
         run_id=row["run_id"],
         target=row["target"],
         started_at=datetime.fromisoformat(row["started_at"]),
         outcome=row["outcome"],
-        cooldown_until=datetime.fromisoformat(cooldown) if cooldown else None,
+        cooldown_until=_optional_time(row["cooldown_until"]),
+        finished_at=_optional_time(row["finished_at"]),
+        message=row["message"],
+        unique_posts=row["unique_posts"],
+        new_posts=row["new_posts"],
     )
 
 
@@ -436,3 +445,26 @@ def recent_runs(connection: sqlite3.Connection, limit: int = 50) -> tuple[RunRec
     """Run terbaru dulu. 50 sudah jauh melebihi kuota harian + masa cooldown."""
     rows = connection.execute("SELECT * FROM runs ORDER BY run_id DESC LIMIT ?", (limit,))
     return tuple(_run_record(row) for row in rows)
+
+
+# --- Ringkasan per target (perintah `status`, docs/specs/0006) --------------------------
+
+
+def target_stats(connection: sqlite3.Connection) -> tuple[TargetStats, ...]:
+    """Jumlah postingan per `source_target`, postingan terbaru, dan kapan terakhir diambil."""
+    rows = connection.execute(
+        """
+        SELECT source_target, COUNT(*) AS posts, MAX(created_at) AS newest_post_at,
+               MAX(last_scraped_at) AS last_scraped_at
+        FROM posts GROUP BY source_target ORDER BY source_target
+        """
+    )
+    return tuple(
+        TargetStats(
+            target=row["source_target"],
+            posts=row["posts"],
+            newest_post_at=row["newest_post_at"],
+            last_scraped_at=row["last_scraped_at"],
+        )
+        for row in rows
+    )

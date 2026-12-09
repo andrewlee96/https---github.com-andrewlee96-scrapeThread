@@ -131,6 +131,11 @@ class RunRecord:
     started_at: datetime
     outcome: RunOutcome
     cooldown_until: datetime | None = None
+    # Hanya untuk perintah `status` (Fase 9, docs/specs/0006); gerbang tidak memakainya.
+    finished_at: datetime | None = None
+    message: str | None = None
+    unique_posts: int | None = None
+    new_posts: int | None = None
 
 
 @dataclass(frozen=True)
